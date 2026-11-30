@@ -102,6 +102,8 @@ PORT_FILES = ('CMakeLists.txt', 'main.cpp', 'stubs.cpp', 'gpu_light.c', 'gpu_ssa
               'runtime_overrides/cellGame.c',   # HDD boot: CATEGORY from PARAM.SFO
               'ssao_gpu.c', 'ssao_gpu.h', 'edge_watch.c', 'game_clock.c',
               'heartbeat.c',       # the low-health heartbeat on the controller
+              'karma_light.c',     # the light bar follows Cole's karma
+              'draw_distance.c',   # PS3_DRAW_DISTANCE: the game's distance table scaled
               'mesh_trim.c',       # Edge geometry's mesh trimming off at scaled resolutions
               'game_patches.cpp', 'run.sh', 'config.toml',
               'macos_host.m',      # App Nap off, thread QoS (macOS)

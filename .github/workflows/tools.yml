@@ -66,8 +66,11 @@ jobs:
       - name: Shell scripts parse
         run: |
           bad=0
+          # package-recomplauncher.sh is zsh (glob qualifiers): dash cannot parse it.
+          command -v zsh >/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y zsh; }
           while IFS= read -r -d '' f; do
             case $(head -n1 "$f") in
+              *zsh*)  zsh -n "$f" ;;
               *bash*) bash -n "$f" ;;
               *)      sh -n "$f" ;;
             esac || { echo "::error file=$f::does not parse"; bad=1; }
