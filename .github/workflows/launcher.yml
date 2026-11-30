@@ -2,7 +2,9 @@
 # the port's own sources bundled as resources (launcher/scripts/stage_port.py)
 # and a check that nothing from the game ends up in a bundle
 # (launcher/scripts/check_bundle.py). Every run uploads the bundles as
-# artifacts; a v* tag also creates a DRAFT release with them attached.
+# artifacts; a v* tag also creates a DRAFT release with the macOS ones
+# attached. The game runs on macOS only, so the Windows and Linux jobs stay
+# as build checks and their artifacts never go on a release.
 #
 # App updates: with the TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD) secrets the
 # macOS job also builds the signed updater bundle
@@ -310,7 +312,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release
-          pattern: infamous1-launcher-*
+          # macOS only: the game does not run on Windows or Linux, so their
+          # installers and checksums are not released (the jobs still check
+          # that the launcher builds there).
+          pattern: infamous1-launcher-macos-*
           merge-multiple: true
 
       - name: Create or update the draft release
@@ -321,15 +326,12 @@ jobs:
         run: |
           ls -la release
           cat > notes.md <<EOF
-          Launcher $TAG. It ships no game files: it rebuilds the game from your own
-          copy of inFAMOUS 2 (NPUA80638) on your computer.
+          Launcher $TAG for macOS (Apple Silicon). It ships no game files: it
+          rebuilds the game from your own copy of inFAMOUS (NPUA80480) on your Mac.
 
-          - **macOS (Apple Silicon)**: the \`.dmg\` (or the \`.app.zip\`). Building
-            and playing work on macOS only for now.
-          - **Windows / Linux**: the installers open the app, but building and
-            playing the game are not supported there yet.
+          - The \`.dmg\` (or the \`.app.zip\`). The game runs on macOS only.
 
-          Checksums: \`SHA256SUMS-*.txt\`.
+          Checksums: \`SHA256SUMS-macos-arm64.txt\`.
 
           Installed apps update themselves from this version on (Advanced >
           Updates > Download and install): keep \`latest.json\` and the
@@ -348,6 +350,6 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release/* --clobber
           else
-            gh release create "$TAG" --draft --verify-tag --title "inFAMOUS 2 recomp launcher $TAG" \
+            gh release create "$TAG" --draft --verify-tag --title "inFAMOUS recomp launcher $TAG" \
               --notes-file notes.md release/*
           fi

@@ -186,6 +186,8 @@ and the binary boots to the tutorial.
 
 CI (`.github/workflows/`) builds the launcher for macOS, Windows and Linux and
 checks the Python and shell tools on every change; no game data is involved.
+Releases carry the macOS files only: the Windows and Linux builds are a check
+that the launcher still compiles there, not something to install.
 
 ## Playing from the terminal
 

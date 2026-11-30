@@ -189,7 +189,8 @@ boota até o tutorial.
 
 O CI (`.github/workflows/`) compila o launcher para macOS, Windows e Linux e
 confere as ferramentas Python e shell a cada mudança; nenhum dado do jogo é
-usado.
+usado. As releases levam só os arquivos do macOS: as builds de Windows e Linux
+só conferem que o launcher ainda compila lá, não são para instalar.
 
 ## Jogando pelo terminal
 
