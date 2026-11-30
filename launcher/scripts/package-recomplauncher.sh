@@ -73,10 +73,17 @@ if [ -z "$app" ]; then
     # The debug map still names the object files the link used, among them
     # Rust's own (~/.rustup) and C ones compiled in ~/.cargo/registry: the
     # debug symbols go (strip -S, after the link: not the step the linker
-    # bug hits), and the bundle is signed again, ad hoc as tauri left it.
+    # bug hits), and the bundle is signed again, ad hoc as tauri left it
+    # (bundle.macOS.signingIdentity "-"): --deep, the whole bundle with its
+    # resources, not only the executable.
     for bin in "$app"/Contents/MacOS/*(N.); do /usr/bin/strip -S "$bin" || fail "strip -S $bin failed"; done
-    /usr/bin/codesign --force --sign - "$app" >/dev/null 2>&1 || fail "codesign $app failed"
+    /usr/bin/codesign --force --deep --sign - "$app" >/dev/null 2>&1 || fail "codesign $app failed"
 fi
+# macOS 27 refuses as "damaged" an app whose only signature is the linker's
+# on the executable ("code has no resources but signature indicates they
+# must be present"): the Resistance ports shipped such zips. Every zip this
+# script makes passes the strict check first, a given --app as well.
+/usr/bin/codesign --verify --deep --strict "$app" || fail "$app: codesign --verify --deep --strict failed (sign it with codesign --force --deep -s -)"
 [ -d "$app" ] || fail "$app: no such .app"
 [ "${app:t}" = "$name" ] || fail "$app: the .app must be called $name (recomplauncher.json starts $program)"
 exe=$app/${program#*/}
