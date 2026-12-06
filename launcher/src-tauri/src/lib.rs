@@ -105,7 +105,8 @@ pub struct Settings {
     /// PS3_UPSCALE: "" (off) or "metalfx" (macOS 13+).
     pub upscale: String,
     /// PS3_RES_SCALE: the internal resolution as a multiple of 1280x720,
-    /// "" (native), "1.5" (1080p), "2" (1440p) or "3" (4K).
+    /// "" (native), "1.5" (1080p), "2" (1440p), "3" (4K) or "auto" (the
+    /// runtime picks the largest that fits the screen the game opens on).
     pub res_scale: String,
     /// PS3_ASPECT: "" (16:9, the game's own), "21:9" or "32:9": a wider
     /// picture with the view widened to the sides (hor+), the HUD kept 16:9.
@@ -680,8 +681,12 @@ fn parse_env_lines(text: &str) -> Vec<(String, String)> {
 /// `${VAR-default}`, so an empty value turns a default off, exactly as on the
 /// command line.
 /// PS3_RES_SCALE for the `res_scale` setting: a multiple above 1 and up to 4
-/// (the runtime's range), or None for native (also for anything unparsable).
+/// (the runtime's range), "auto" (the runtime picks it from the screen), or
+/// None for native (also for anything unparsable).
 fn res_scale_value(v: &str) -> Option<String> {
+    if v.trim().eq_ignore_ascii_case("auto") {
+        return Some("auto".into());
+    }
     let x: f32 = v.trim().parse().ok()?;
     if x > 1.0 && x <= 4.0 {
         Some(format!("{}", (x * 4.0).round() / 4.0))
@@ -3023,7 +3028,7 @@ mod tests {
         let env: BTreeMap<_, _> = launch_env(&s, &inst, &none).into_iter().collect();
         assert_eq!(env.get("PS3_AA").map(String::as_str), Some("smaa-fxaa"));
         assert!(!env.contains_key("PS3_RES_SCALE"), "native resolution passes nothing");
-        for (v, want) in [("1.5", Some("1.5")), ("2", Some("2")), ("3", Some("3")), ("1", None), ("", None), ("9", None), ("x", None)] {
+        for (v, want) in [("1.5", Some("1.5")), ("2", Some("2")), ("3", Some("3")), ("auto", Some("auto")), ("1", None), ("", None), ("9", None), ("x", None)] {
             s.res_scale = v.into();
             let env: BTreeMap<_, _> = launch_env(&s, &inst, &none).into_iter().collect();
             assert_eq!(env.get("PS3_RES_SCALE").map(String::as_str), want, "res_scale {v:?}");
