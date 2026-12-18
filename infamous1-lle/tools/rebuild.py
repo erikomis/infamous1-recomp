@@ -86,6 +86,7 @@ TESTED_APP_VER = '01.00'
 TESTED_EBOOT_ELF_SHA256 = '5e22402aa3ffe695106abc1a9956fa3ea78e4977c32d80b37b6db4c3ba7110c7'
 # End of the PPU code: the last import stub (0x55EB24) plus its 0x20 stride.
 PPU_CODE_END = '0x55EB44'
+PPU_SPIN_WAIT = '0x00420B1C'   # beq back to 0x420B00 in func_00420AD8 (step_ppu)
 FIRMWARE = ('liblv2', 'libsysmodule', 'libsre')
 # sha256 of the decrypted firmware modules (PS3 firmware 4.93) the port is
 # tested with. Hashes, not data: a different one only warns.
@@ -1146,10 +1147,18 @@ class Rebuild:
         emit('PROGRESS', 'ppu', self.idx('ppu'), 'loading EBOOT.elf')
         self.run('ppu', [self.py, self.T('ppu_loader.py'), self.elf, '-o', 'out/'], cwd=self.port)
         emit('PROGRESS', 'ppu', self.idx('ppu'), 'translating (a few minutes)')
+        # The main thread's wait for the SPU job counters (func_00420AD8 polls
+        # func_0041DEC8 until it returns non-zero): its back-edge calls
+        # ppu_spin_pause(), a yield hint, or a nap with PPU_SPIN_NAP_US.
+        try:
+            with open(self.T('ppu_lifter.py')) as f:
+                spin = ['--spin-wait', PPU_SPIN_WAIT] if '--spin-wait' in f.read() else []
+        except OSError:
+            spin = []
         self.run('ppu', [self.py, self.T('ppu_lifter.py'), self.elf,
                          '--functions', 'out/EBOOT.functions.json', '--hle-stubs', 'out/EBOOT.imports.json',
                          '--code-end', PPU_CODE_END, '--max-chunk-lines', '150000',
-                         '--jobs', str(self.jobs), '--output', 'recompiled/'], cwd=self.port)
+                         '--jobs', str(self.jobs), '--output', 'recompiled/'] + spin, cwd=self.port)
 
     def step_spu(self):
         self.fresh('spu')
@@ -1215,8 +1224,12 @@ class Rebuild:
                 continue
             self.run('jobs', [self.py, os.path.join(tools, 'relift_jobmod.py'), mod, '--insn-guard', ','.join(ok),
                               '--jobmods', 'spu/jobmods', '--out', 'spu'], cwd=self.port)
-        # No DA7ABA5E data modules in this EBOOT, and the relocatable-job
-        # scanner finds none: lift_datamods.py / lift_relocmods.py do not apply.
+        # No DA7ABA5E data modules in this EBOOT: lift_datamods.py does not
+        # apply. The 13 position-independent callback blobs (inFAMOUS 1 layout,
+        # see lift_relocmods.py) are lifted relocatable and registered by
+        # content, so the SPU job that calls them stops interpreting them.
+        self.run('jobs', [self.py, os.path.join(tools, 'lift_relocmods.py'), self.elf, '--out', 'spu'],
+                 cwd=self.port)
 
     def step_dlc(self):
         if not os.environ.get('PS3_RAP_KEY'):

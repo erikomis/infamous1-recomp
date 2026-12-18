@@ -203,7 +203,7 @@ if(PORT_HEARTBEAT_POKE)
     set_source_files_properties(heartbeat.c PROPERTIES COMPILE_DEFINITIONS HEARTBEAT_POKE)
 endif()
 
-add_executable(${PROJECT_NAME}
+set(INFAMOUS1_PORT_SOURCES
     main.cpp
     runtime_overrides/cellGame.c
     stubs.cpp
@@ -223,6 +223,23 @@ add_executable(${PROJECT_NAME}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+if(ANDROID)
+    # Android (experimental, android/): the game is a shared library that
+    # SDLActivity loads after libSDL2.so and enters through SDL_main.
+    # infamous1_android.cpp sets up the folders, the environment and the log
+    # run.sh provides on the Mac (the Resistance port's layout);
+    # infamous1_touch.cpp is the on-screen controller (android/.../TouchPad.java).
+    add_library(${PROJECT_NAME} SHARED ${INFAMOUS1_PORT_SOURCES} infamous1_android.cpp infamous1_touch.cpp)
+    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME main)
+    target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 log android)
+    # Android 15+ devices may use 16 KB pages: every LOAD segment must be aligned to it.
+    target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections" "-Wl,-Bsymbolic-functions")
+    # The NDK puts -g on every compile; on the lifted chunks that multiplies the
+    # compiler's memory and the object size for symbols nobody reads.
+    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-g0")
+else()
+    add_executable(${PROJECT_NAME} ${INFAMOUS1_PORT_SOURCES})
+endif()
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
@@ -238,6 +255,15 @@ if(SPU_SOURCES)
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT)
     if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+    endif()
+    # PORT_SPU_APPROX_FLOAT: the lifted SPU code's float arithmetic in the host's
+    # rounding (round to nearest) instead of the SPU's truncation -- a last-bit
+    # difference, as RPCS3's default "approximate xfloat" (spu_helpers.h,
+    # SPU_APPROX_FLOAT). ARM64 only; off by default.
+    option(PORT_SPU_APPROX_FLOAT "Lifted SPU float ops in host rounding (faster, last-bit differences)" OFF)
+    if(PORT_SPU_APPROX_FLOAT AND SPU_LIFTED)
+        set_property(SOURCE ${SPU_LIFTED} APPEND PROPERTY COMPILE_DEFINITIONS SPU_APPROX_FLOAT)
+        message(STATUS "SPU float:       approximate (host rounding)")
     endif()
 endif()
 
