@@ -3,8 +3,6 @@
   "format": 1,
   "name": "inFAMOUS",
   "repo": "erikomis/infamous1-recomp",
-  "requires": ["start", "start.macos", "exit_codes", "settings.json", "settings.choices", "settings.slider", "settings.groups"],
-  "min": "0.90.0-beta.27",
   "game": {
     "kind": "folder",
     "label": "Your own inFAMOUS from the PlayStation Store (NPUA80480, version 01.00) as RPCS3 installed it: the NPUA80480 folder in RPCS3's dev_hdd0/game. The licence (.rap) is found in RPCS3 on its own. RPCS3 and the PS3 firmware are needed too: they decrypt your copy. The disc release (BCUS98119) doesn't work yet.",
@@ -20,8 +18,7 @@
   "prepare": {
     "program": ["infamous1-recomp.app/Contents/MacOS/infamous1-launcher"],
     "args": ["--prepare", "--game", "{game}"],
-    "label": "Building the game for your Mac from your copy (the first time takes about 10 minutes and about 5 GB; macOS may ask once to install Apple's Command Line Tools)",
-    "timeout": 7200
+    "label": "Building the game for your Mac from your copy (the first time takes about 10 minutes and about 5 GB; macOS may ask once to install Apple's Command Line Tools)"
   },
   "config": [
     {
