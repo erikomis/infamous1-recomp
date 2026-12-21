@@ -86,7 +86,7 @@ TESTED_APP_VER = '01.00'
 TESTED_EBOOT_ELF_SHA256 = '5e22402aa3ffe695106abc1a9956fa3ea78e4977c32d80b37b6db4c3ba7110c7'
 # End of the PPU code: the last import stub (0x55EB24) plus its 0x20 stride.
 PPU_CODE_END = '0x55EB44'
-PPU_SPIN_WAIT = '0x00420B1C'   # beq back to 0x420B00 in func_00420AD8 (step_ppu)
+PPU_SPIN_WAIT = '0x00420B1C@r4'   # beq back to 0x420B00 in func_00420AD8; r4 = the job-chain counters func_0041DEC8 polled (step_ppu)
 FIRMWARE = ('liblv2', 'libsysmodule', 'libsre')
 # sha256 of the decrypted firmware modules (PS3 firmware 4.93) the port is
 # tested with. Hashes, not data: a different one only warns.
@@ -136,9 +136,35 @@ WWSJOB_PM_SIZE = 11648
 # Extra lifted entry points beyond the plain lift, found at run time and
 # present in the build the port is tested with (an interrupted SPU job that
 # resumes at an address with no lifted entry runs on the interpreter there).
-# The audio image's call-return PCs (spu_0003_at_006A4E80) are added by
-# tools/relift_spu_returns.py.
-JOBMOD_EXTRA = (('jobmod_542edebc6499_e80', ('0x18BB0',)),)
+# The SPURS task images' call-return PCs and pointer-reached functions
+# (spu_0002/0003/0004) are added by tools/relift_spu_returns.py.
+JOBMOD_EXTRA = (
+    ('jobmod_542edebc6499_e80', ('0x18BB0',
+        # the two functions of each descriptor at LS 0x1C730, 0x1C9C0, 0x1CC80
+        '0x10FE0', '0x11368', '0x11738', '0x115A8', '0x120C0', '0x11F70')),
+    # Edge geometry: the software-pipelined loop at 0xE098 ends in
+    # `bi $82` through the table at LS 0x10FC4, whose 0xE120 had no
+    # entry -- two thirds of all interpreted SPU steps on Android.
+    ('jobmod_2e6aac472eee_ec2c0', ('0xE120',)),
+    # Functions only a pointer in the module's data leads to, so the lift had
+    # no entry and the interpreter ran them up to the next lifted address:
+    # the job's main (the crt's `lqr` + `bisl`), a static constructor in
+    # __CTOR_LIST__, and the two functions of a descriptor (id, 0, fn, fn).
+    ('jobmod_0308a0f1346d_e4e10', ('0x4DC8',)),   # main
+    ('jobmod_42f77b31ebf2_e80', ('0xA1F8', '0x9D00', '0xB0B8', '0xA9C0', '0xBC80', '0xBA80', '0x7788')),   # descriptor, record table
+    ('jobmod_44377568bd76_e80', ('0x43A0', '0x4578', '0x4238')),   # descriptor, ctor
+    ('jobmod_50f371dc382d_e3d90', ('0x6CF8',)),   # main
+    ('jobmod_54e4b59fdaf0_e2128', ('0x5760',)),   # main
+    ('jobmod_68fb7b34a4d0_e80', ('0x4240', '0x41C8')),   # descriptor
+    ('jobmod_8be4e1baa334_e27d0', ('0x6388', '0x53F8')),   # main, ctor
+    ('jobmod_c4539324c102_ebac8', ('0xCD88',)),   # main
+    ('jobmod_c83dc5b0b7ee_e6790', ('0x8E38',)),   # main
+    ('jobmod_cdea34a3d08b_e2728', ('0x6318',)),   # main
+    ('jobmod_d3e362549616_e23f8', ('0x4FD8',)),   # main
+    ('jobmod_d46637430ef9_e5bb8', ('0x7B58',)),   # main
+    ('jobmod_dd9ad41fb76a_ebe0', ('0x4890', '0x41D0')),   # main, ctor
+    ('jobmod_e8de8458194f_edf40', ('0x105A0',)),   # main
+)
 # instructions the port decides about at run time (spu_lifter.py --insn-guard):
 # the Edge geometry function that trims meshes returns at once while the
 # targets are scaled (mesh_trim.c; RPCS3's "Disable Mesh Trimming" writes a
@@ -1182,9 +1208,9 @@ class Rebuild:
                          '--out', 'spu/spu_workloads.c', '--register-fn', 'infamous1_spu_register_all',
                          '--constructor', '--title', 'infamous1', '--eboot', self.elf],
                  cwd=self.port)
-        # the audio image resumes at its call-return PCs after an interrupt:
-        # relift it with every spu_link() target as an entry
-        emit('PROGRESS', 'spu', self.idx('spu'), 'audio image call returns')
+        # the SPURS task images resume at call-return PCs and reach some
+        # functions only through pointers: relift them with those as entries
+        emit('PROGRESS', 'spu', self.idx('spu'), 'SPU task image entries')
         self.run('spu', [self.py, os.path.join(self.port, 'tools', 'relift_spu_returns.py'),
                          '--toolkit', self.toolkit], cwd=self.port)
 
@@ -1204,7 +1230,11 @@ class Rebuild:
                           '--register', 'spu/jobmods_register.c', '--symbol-prefix', 'infamous1'], cwd=self.port)
         # entries the interpreter was seen resuming at (SPU_REJOIN_DBG /
         # "branched into unlifted LS"), added by hand to the dev build
+        guarded = {mod for mod, _ in JOBMOD_GUARD}
+        extras = dict(JOBMOD_EXTRA)
         for mod, extra in JOBMOD_EXTRA:
+            if mod in guarded:
+                continue      # lifted once below, with its guards and these entries
             self.run('jobs', [self.py, os.path.join(tools, 'relift_jobmod.py'), mod, '--extra', ','.join(extra),
                               '--jobmods', 'spu/jobmods', '--out', 'spu'], cwd=self.port)
         try:
@@ -1219,16 +1249,39 @@ class Rebuild:
             raw = open(binp, 'rb').read() if os.path.isfile(binp) else b''
             ok = [f'0x{a:X}={fn}' for a, word, fn in guards
                   if len(raw) >= a - 0x4000 + 4 and int.from_bytes(raw[a - 0x4000:a - 0x4000 + 4], 'big') == word]
+            extra = ['--extra', ','.join(extras[mod])] if mod in extras else []
             if len(ok) != len(guards):
                 emit('WARN', 'jobs', f'{mod}: not the expected code; lifted without its run-time guards')
+                if extra:
+                    self.run('jobs', [self.py, os.path.join(tools, 'relift_jobmod.py'), mod] + extra +
+                             ['--jobmods', 'spu/jobmods', '--out', 'spu'], cwd=self.port)
                 continue
-            self.run('jobs', [self.py, os.path.join(tools, 'relift_jobmod.py'), mod, '--insn-guard', ','.join(ok),
-                              '--jobmods', 'spu/jobmods', '--out', 'spu'], cwd=self.port)
+            self.run('jobs', [self.py, os.path.join(tools, 'relift_jobmod.py'), mod, '--insn-guard', ','.join(ok)] + extra +
+                             ['--jobmods', 'spu/jobmods', '--out', 'spu'], cwd=self.port)
         # No DA7ABA5E data modules in this EBOOT: lift_datamods.py does not
         # apply. The 13 position-independent callback blobs (inFAMOUS 1 layout,
         # see lift_relocmods.py) are lifted relocatable and registered by
         # content, so the SPU job that calls them stops interpreting them.
         self.run('jobs', [self.py, os.path.join(tools, 'lift_relocmods.py'), self.elf, '--out', 'spu'],
+                 cwd=self.port)
+        # SPU regions: the task images and the job modules compiled a second
+        # time with registers in C locals, hooked into the lifted functions.
+        # The guarded Edge instruction stays on the lifted code.
+        try:
+            with open(self.T('spu_regions.py')) as f:
+                regions_ok = '--skip-at' in f.read()
+        except OSError:
+            regions_ok = False
+        if not regions_ok:
+            emit('WARN', 'jobs', "the toolkit has no spu_regions.py --skip-at; SPU regions not compiled")
+            return
+        emit('PROGRESS', 'jobs', self.idx('jobs'), 'SPU regions')
+        args = []
+        for mod, guards in JOBMOD_GUARD:
+            args += ['--skip-at', '%s=%s' % (mod, ','.join('0x%X' % a for a, _w, _fn in guards))]
+        for mod, extra in JOBMOD_EXTRA:
+            args += ['--extra', '%s=%s' % (mod, ','.join(extra))]
+        self.run('jobs', [self.py, os.path.join(tools, 'apply_spu_regions.py'), '--toolkit', self.toolkit] + args,
                  cwd=self.port)
 
     def step_dlc(self):

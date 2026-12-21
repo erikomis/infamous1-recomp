@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 extern uint8_t* vm_base;
 
@@ -49,7 +50,7 @@ static float dd_factor(const char* e)
     char* end = NULL;
     const float f = strtof(e, &end);
     if (end == e || !(f == f)) return 1.0f;
-    return f < 1.0f ? 1.0f : f > 4.0f ? 4.0f : f;
+    return f < 0.6f ? 0.6f : f > 4.0f ? 4.0f : f;
 }
 
 /* Class i of the table at `factor`: 0 and the last ("always") unchanged. */
@@ -96,17 +97,55 @@ static int dd_apply(float factor)
  * PS3_DRAW_DISTANCE (the ELF is loaded before the first frame; the world is
  * not built yet); then, about twice a second, PS3_DRAW_DISTANCE_PCT from
  * PS3_TOGGLE_FILE (100 = the PS3's) changes it live, for A/B on one scene. */
+/* PS3_DRAW_DISTANCE_AUTO=<fps>: hold that frame rate by moving the factor
+ * between PS3_DRAW_DISTANCE_MIN (default 0.6, the floor) and PS3_DRAW_DISTANCE (default
+ * 1): the visibility job's SPU work grows with the square of the distance, and
+ * on a phone that is the frame. Once a second: below the target the factor
+ * drops 0.1, well above it climbs back 0.05 -- pop-in only while it is needed. */
+static double dd_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
 void infamous1_draw_distance_frame(void)
 {
     static int state;      /* 0 first frame, 1 running, -1 table not found */
     static float current = 1.0f;
     static unsigned frames;
+    static float auto_fps, auto_lo, auto_hi;
+    static double auto_t0;
+    static unsigned auto_n;
     if (state < 0) return;
     float want = current;
     if (state == 0) {
         state = 1;
         want = dd_factor(getenv("PS3_DRAW_DISTANCE"));
+        const char* a = getenv("PS3_DRAW_DISTANCE_AUTO");
+        if (a && *a && atof(a) > 0) {
+            auto_fps = (float)atof(a);
+            auto_hi = want;
+            auto_lo = dd_factor(getenv("PS3_DRAW_DISTANCE_MIN") ? getenv("PS3_DRAW_DISTANCE_MIN") : "0.6");
+            if (auto_lo > auto_hi) auto_lo = auto_hi;
+            auto_t0 = dd_now();
+            fprintf(stderr, "[draw distance] auto: hold %.1f fps with x%.2f .. x%.2f\n",
+                    (double)auto_fps, (double)auto_lo, (double)auto_hi);
+        }
         if (want == 1.0f) return;
+    } else if (auto_fps > 0) {
+        ++auto_n;
+        const double t = dd_now();
+        if (t - auto_t0 < 1.0) return;
+        const float fps = (float)(auto_n / (t - auto_t0));
+        auto_n = 0;
+        auto_t0 = t;
+        if (fps < auto_fps - 0.5f) want = current - 0.1f;
+        else if (fps > auto_fps + 2.0f) want = current + 0.05f;
+        else return;
+        if (want < auto_lo) want = auto_lo;
+        if (want > auto_hi) want = auto_hi;
+        if (fabsf(want - current) < 0.01f) return;
     } else {
         if (++frames % 30) return;
         const int pct = ps3_toggle_get("PS3_DRAW_DISTANCE_PCT", -1);

@@ -267,6 +267,31 @@ if(SPU_SOURCES)
     endif()
 endif()
 
+# SPU regions (tools/apply_spu_regions.py): the lifted functions compiled a
+# second time with registers in C locals, hooked in at the start of each
+# lifted function. Present only once the tool has run; then the hooks are in
+# spu_recomp.c and these must be linked. With PORT_SPU_REGIONS off, or on a
+# host the regions have no form for, every hook returns 0 and the lifted code
+# runs. -frounding-math: nothing may move across the change to round toward
+# zero; -ffp-contract=off: the SPU has no fused forms the compiler may invent.
+if(PORT_ENABLE_SPU)
+    file(GLOB SPU_REGION_SOURCES CONFIGURE_DEPENDS "${SPU_DIR}/*/spu_regions.c")
+    if(SPU_REGION_SOURCES)
+        option(PORT_SPU_REGIONS "Run the SPU regions (AArch64 NEON)" ON)
+        list(LENGTH SPU_REGION_SOURCES SPU_REGION_COUNT)
+        target_sources(${PROJECT_NAME} PRIVATE ${SPU_REGION_SOURCES})
+        set_source_files_properties(${SPU_REGION_SOURCES} PROPERTIES
+            INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
+            COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off")
+        if(PORT_SPU_REGIONS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$|^armv8")
+            set_property(SOURCE ${SPU_REGION_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_REGIONS_NEON)
+            message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), NEON")
+        else()
+            message(STATUS "SPU regions:     ${SPU_REGION_COUNT} image(s), off (hooks return 0)")
+        endif()
+    endif()
+endif()
+
 # app.rc carries the icon, the version block and the manifest, and needs a
 # resource compiler. Listing it as a source on a host that has none is not a
 # link error, it is a "no rule to make" for a file nothing can consume.

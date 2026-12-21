@@ -12,10 +12,10 @@ uint8_t* vm_base;
 
 int main(void)
 {
-    /* The factor: unset / junk 1, clamped to [1, 4]. */
+    /* The factor: unset / junk 1, clamped to [0.6, 4]. */
     assert(dd_factor(NULL) == 1.0f && dd_factor("") == 1.0f && dd_factor("x") == 1.0f);
     assert(dd_factor("2") == 2.0f && dd_factor("1.5") == 1.5f);
-    assert(dd_factor("0.5") == 1.0f && dd_factor("9") == 4.0f && dd_factor("nan") == 1.0f);
+    assert(dd_factor("0.6") == 0.6f && dd_factor("0.5") == 0.6f && dd_factor("9") == 4.0f && dd_factor("nan") == 1.0f);
 
     /* Classes: 0 and "always" unchanged, the rest scaled. */
     assert(dd_scaled(0, 2.0f) == 0.0f && dd_scaled(7, 2.0f) == 1000000.0f);
