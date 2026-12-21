@@ -1,3 +1,160 @@
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+index 2c3ecbf5..d2a9b6f1 100644
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -177,9 +177,23 @@ void rsx_vertex_fetch_plan_set_inline(
+ 
+ void rsx_vertex_fetch_plan_prepare(
+     rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
++{
++    rsx_vertex_fetch_plan_prepare_ex(plan, refs, count, 0);
++}
++
++void rsx_vertex_fetch_plan_prepare_ex(
++    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
++    int consecutive)
+ {
+     if (!plan)
+         return;
++    /* Ordinary per-vertex attributes (frequency 0/1) all span the same
++     * elements: find them once for the draw instead of once per attribute,
++     * and not at all for a consecutive run that does not wrap the 20-bit
++     * element index. The per-attribute walk was 2.2 ms of the RSX thread a
++     * frame in New Marais. */
++    int plain_known = 0;
++    u32 plain_first = UINT_MAX, plain_last = 0;
+     for (u32 slot = 0; slot < plan->layout.count; slot++) {
+         const u32 attr = plan->layout.attrs[slot];
+         rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+@@ -215,7 +229,26 @@ void rsx_vertex_fetch_plan_prepare(
+ 
+         u32 first = UINT_MAX;
+         u32 last = 0;
+-        for (u32 i = 0; i < count; i++) {
++        if (fetch->desc.frequency <= 1) {
++            if (!plain_known) {
++                plain_known = 1;
++                const u32 e0 = rsx_vertex_element_index(
++                    refs[0].vertex_id, refs[0].base_index, 0, 0);
++                if (consecutive && (u64)e0 + count - 1u <= 0x000FFFFFu) {
++                    plain_first = e0;
++                    plain_last = e0 + count - 1u;
++                } else {
++                    for (u32 i = 0; i < count; i++) {
++                        const u32 element = rsx_vertex_element_index(
++                            refs[i].vertex_id, refs[i].base_index, 0, 0);
++                        if (element < plain_first) plain_first = element;
++                        if (element > plain_last) plain_last = element;
++                    }
++                }
++            }
++            first = plain_first;
++            last = plain_last;
++        } else for (u32 i = 0; i < count; i++) {
+             const u32 element = rsx_vertex_element_index(
+                 refs[i].vertex_id, refs[i].base_index,
+                 fetch->desc.frequency,
+@@ -338,8 +371,54 @@ static inline const u8* rsx_fetch_source(
+     return NULL;
+ }
+ 
++/* Exact bit-identical UNORM8 lookup table (k / 255.0f for k = 0..255):
++ * eliminates floating-point division in the inner vertex-fetch loop. */
++static float s_rsx_unorm8_lut[256];
++static int   s_rsx_unorm8_lut_ready = 0;
++static void rsx_unorm8_lut_init(void)
++{
++    for (u32 i = 0; i < 256; i++)
++        s_rsx_unorm8_lut[i] = (float)i / 255.0f;
++    __atomic_store_n(&s_rsx_unorm8_lut_ready, 1, __ATOMIC_RELEASE);
++}
++
++/* Fast-path guard: when prepare_ex resolved a contiguous stable_base for a
++ * plain per-vertex attribute (frequency <= 1) and every ref in refs[0..count-1]
++ * falls inside [stable_first, stable_last], we can index directly from
++ * stable_base without per-vertex frequency/divider/NULL/bounds checks. */
++static inline int rsx_fetch_fast_eligible(
++    const rsx_vertex_fetch_attr* fetch, const rsx_vertex_ref* refs, u32 count)
++{
++    if (!fetch->stable_base || fetch->desc.frequency > 1)
++        return 0;
++    const u32 first = fetch->stable_first, last = fetch->stable_last;
++    /* Spot-check endpoints first; prepare_ex already spans all refs for plain
++     * attributes, so if the caller passed the same refs this is always true. */
++    const u32 e0 = (refs[0].vertex_id + refs[0].base_index) & 0x000FFFFFu;
++    const u32 eN = (refs[count - 1].vertex_id + refs[count - 1].base_index) & 0x000FFFFFu;
++    if (e0 < first || e0 > last || eN < first || eN > last)
++        return 0;
++    for (u32 i = 1; i + 1 < count; i++) {
++        const u32 e = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
++        if (__builtin_expect(e < first || e > last, 0))
++            return 0;
++    }
++    return 1;
++}
++
+ #define RSX_FETCH_LOOP(...)                                                  \
+-    for (u32 i = 0; i < count; i++) {                                        \
++    if (fast_stable) {                                                       \
++        const u8* const _base = fetch->stable_base;                          \
++        const u32 _first = fetch->stable_first;                              \
++        const u64 _stride = fetch->stride;                                   \
++        u8* _dst = out + slot * 16u;                                         \
++        for (u32 i = 0; i < count; i++, _dst += ostride) {                   \
++            float* v = (float*)_dst;                                         \
++            const u32 _el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu; \
++            const u8* src = _base + (u64)(_el - _first) * _stride;           \
++            __VA_ARGS__;                                                     \
++        }                                                                    \
++    } else for (u32 i = 0; i < count; i++) {                                 \
+         float* v = (float*)(out + (u64)i * ostride + slot * 16u);            \
+         const u8* src = rsx_fetch_source(plan, fetch, attr, &refs[i]);       \
+         if (src) { __VA_ARGS__; continue; }                                  \
+@@ -358,6 +437,8 @@ int rsx_vertex_fetch_all(
+         return 1;
+     if (!out && ostride)
+         return 0;
++    if (__builtin_expect(!__atomic_load_n(&s_rsx_unorm8_lut_ready, __ATOMIC_ACQUIRE), 0))
++        rsx_unorm8_lut_init();
+     for (u32 slot = 0; slot < plan->layout.count; slot++) {
+         const u32 attr = plan->layout.attrs[slot];
+         const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+@@ -368,6 +449,7 @@ int rsx_vertex_fetch_all(
+                        fetch->default_value, 16);
+             continue;
+         }
++        const int fast_stable = rsx_fetch_fast_eligible(fetch, refs, count);
+         if (type == RSX_VTX_TYPE_FLOAT && size == 3) {
+             RSX_FETCH_LOOP({
+                 const u32 a = rsx_be32(src), b = rsx_be32(src + 4),
+@@ -413,7 +495,26 @@ int rsx_vertex_fetch_all(
+         } else if (type == RSX_VTX_TYPE_UNORM8 && size <= 4) {
+             RSX_FETCH_LOOP({
+                 v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
+-                for (u32 k = 0; k < size; k++) v[k] = src[k] / 255.0f;
++                for (u32 k = 0; k < size; k++) v[k] = s_rsx_unorm8_lut[src[k]];
++            })
++        } else if (type == RSX_VTX_TYPE_SNORM16 && size <= 4) {
++            /* inFAMOUS 2's most common attribute (snorm16x3 positions and
++             * normals) used to take the per-element reference decoder. */
++            RSX_FETCH_LOOP({
++                v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
++                for (u32 k = 0; k < size; k++)
++                    v[k] = (s16)rsx_be16(src + k * 2u) / 32767.0f;
++            })
++        } else if (type == RSX_VTX_TYPE_SINT16 && size <= 4) {
++            RSX_FETCH_LOOP({
++                v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
++                for (u32 k = 0; k < size; k++)
++                    v[k] = (float)(s16)rsx_be16(src + k * 2u);
++            })
++        } else if (type == RSX_VTX_TYPE_UINT8 && size <= 4) {
++            RSX_FETCH_LOOP({
++                v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
++                for (u32 k = 0; k < size; k++) v[k] = (float)src[k];
+             })
+         } else {
+             /* Everything else, and any size the decoder clamps: the
 diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
 index 35052c67..c55e28f2 100644
 --- a/runtime/ppu/ppu_vmx.h
@@ -462,7 +619,7 @@ index c610dad5..69aacf1e 100644
              __attribute__((musttail)) return fn(ctx);
          }
 diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
-index ab59cbee..fcfe40f6 100644
+index ab59cbee..6621ab1e 100644
 --- a/tools/ppu_lifter.py
 +++ b/tools/ppu_lifter.py
 @@ -157,59 +157,73 @@ extern uint8_t* vm_base;
@@ -830,7 +987,7 @@ index ab59cbee..fcfe40f6 100644
  }
  /* Round to single: the result must be representable in single format, NaNs
   * included -- their payload is truncated to the single fraction (as RPCS3). */
-@@ -342,6 +575,92 @@ static inline double ppu_frsp(double b)
+@@ -342,6 +575,94 @@ static inline double ppu_frsp(double b)
      }
      return (double)(float)b;
  }
@@ -862,12 +1019,12 @@ index ab59cbee..fcfe40f6 100644
 +{
 +    uint64_t b; memcpy(&b, &v, 8);
 +    uint32_t e = (uint32_t)(b >> 52) & 0x7FFu, w;
-+    if (e > 1150u && e != 2047u) {
++    if (__builtin_expect((uint32_t)(e - 897u) <= 253u || (b << 1) == 0 || e == 2047u, 1)) {
++        w = (uint32_t)((b >> 32) & 0xC0000000u) | (uint32_t)((b >> 29) & 0x3FFFFFFFu);
++    } else if (e > 1150u) {
 +        /* Beyond the single range the ISA leaves the result undefined;
 +         * store the signed infinity a conversion gives (as RPCS3). */
 +        w = ((uint32_t)(b >> 32) & 0x80000000u) | 0x7F800000u;
-+    } else if (e > 896u || (b << 1) == 0) {
-+        w = (uint32_t)((b >> 32) & 0xC0000000u) | (uint32_t)((b >> 29) & 0x3FFFFFFFu);
 +    } else {
 +        w = (uint32_t)(b >> 32) & 0x80000000u;
 +        if (e >= 874u) {
@@ -887,43 +1044,45 @@ index ab59cbee..fcfe40f6 100644
 + * NaN's bits: sign, all-ones exponent, fraction << 29. */
 +static inline double ppu_lfs_val(uint32_t w)
 +{
-+    double d;
-+    if ((w & 0x7FFFFFFFu) > 0x7F800000u) {
-+        uint64_t b = ((uint64_t)(w & 0x80000000u) << 32) | 0x7FF0000000000000ull |
-+                     ((uint64_t)(w & 0x007FFFFFu) << 29);
-+        memcpy(&d, &b, 8);
-+#ifdef PPU_FP_AUDIT
-+        PPU_FP_AUDIT_INC(3); if (!(w & 0x00400000u)) PPU_FP_AUDIT_INC(2);
-+#endif
-+        return d;
++    if (__builtin_expect((w & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
++        float f; memcpy(&f, &w, 4);
++        return (double)f;
 +    }
-+    float f; memcpy(&f, &w, 4);
-+    return (double)f;
++    double d;
++    uint64_t b = ((uint64_t)(w & 0x80000000u) << 32) | 0x7FF0000000000000ull |
++                 ((uint64_t)(w & 0x007FFFFFu) << 29);
++    memcpy(&d, &b, 8);
++#ifdef PPU_FP_AUDIT
++    PPU_FP_AUDIT_INC(3); if (!(w & 0x00400000u)) PPU_FP_AUDIT_INC(2);
++#endif
++    return d;
 +}
 +/* fsqrt/frsqrte: a NaN input propagates quieted; an invalid operation
 + * (negative non-zero input) gives the default +QNaN, not x86's negative one. */
 +static inline double ppu_fsqrt(double b)
 +{
-+    if (b != b) return ppu_fp_quiet(b);
 +    double r = sqrt(b);
++    if (__builtin_expect(r == r, 1)) return r;
++    if (b != b) return ppu_fp_quiet(b);
 +#ifdef PPU_FP_AUDIT
-+    if (r != r) { uint64_t u; memcpy(&u, &r, 8); PPU_FP_AUDIT_INC(4); if (u != 0x7FF8000000000000ULL) PPU_FP_AUDIT_INC(5); }
++    { uint64_t u; memcpy(&u, &r, 8); PPU_FP_AUDIT_INC(4); if (u != 0x7FF8000000000000ULL) PPU_FP_AUDIT_INC(5); }
 +#endif
-+    return r != r ? ppu_fp_default_qnan() : r;
++    return ppu_fp_default_qnan();
 +}
 +static inline double ppu_frsqrte(double b)
 +{
-+    if (b != b) return ppu_fp_quiet(b);
 +    double r = 1.0 / sqrt(b);
++    if (__builtin_expect(r == r, 1)) return r;
++    if (b != b) return ppu_fp_quiet(b);
 +#ifdef PPU_FP_AUDIT
-+    if (r != r) { uint64_t u; memcpy(&u, &r, 8); PPU_FP_AUDIT_INC(4); if (u != 0x7FF8000000000000ULL) PPU_FP_AUDIT_INC(5); }
++    { uint64_t u; memcpy(&u, &r, 8); PPU_FP_AUDIT_INC(4); if (u != 0x7FF8000000000000ULL) PPU_FP_AUDIT_INC(5); }
 +#endif
-+    return r != r ? ppu_fp_default_qnan() : r;
++    return ppu_fp_default_qnan();
 +}
  /* FPSCR (Book I 4.2.2), big-endian bit n = 1u << (31 - n). FEX (1) and VX (2)
   * are summaries and never written directly: VX = OR of the VX* bits (7-12,
   * 21-23), FEX = OR of each exception bit ANDed with its enable (VX/VE, OX/OE,
-@@ -382,6 +701,121 @@ static inline uint32_t ppu_mcrfs(ppu_context* ctx, int bfa)
+@@ -382,6 +703,121 @@ static inline uint32_t ppu_mcrfs(ppu_context* ctx, int bfa)
      return field;
  }
  
@@ -1045,7 +1204,7 @@ index ab59cbee..fcfe40f6 100644
  /* AltiVec register byte order: ctx->vr holds RAW big-endian guest bytes (lvx is
   * a plain 16-byte memcpy). Byte/word MOVE ops (vperm, vmrgh*, vsldoi, vspltw)
   * operate on those bytes directly and are endian-correct. But ops that
-@@ -393,18 +827,42 @@ static inline uint32_t ppu_vbswap32(uint32_t x) {
+@@ -393,18 +829,42 @@ static inline uint32_t ppu_vbswap32(uint32_t x) {
      return (x >> 24) | ((x >> 8) & 0xFF00u) | ((x << 8) & 0xFF0000u) | (x << 24);
  }
  static inline void ppu_vldf4(const void* v, float o[4]) {
@@ -1088,7 +1247,7 @@ index ab59cbee..fcfe40f6 100644
      uint8_t* p = (uint8_t*)v;
      for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
  }
-@@ -810,7 +1268,9 @@ _MAX_MID_TAIL = 0x6000
+@@ -810,7 +1270,9 @@ _MAX_MID_TAIL = 0x6000
  
  def _last_line_is_terminator(body_lines: list[str]) -> bool:
      """True if the function's last instruction is an unconditional terminator
@@ -1099,7 +1258,7 @@ index ab59cbee..fcfe40f6 100644
      for line in reversed(body_lines):
          s = line.strip()
          if not s or s.endswith(":") or s.startswith("loc_") and s.endswith(": ;"):
-@@ -825,7 +1285,7 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
+@@ -825,7 +1287,7 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
          if t.startswith("if ("):
              return False
          return (t.startswith("return") or "goto " in t or
@@ -1108,7 +1267,7 @@ index ab59cbee..fcfe40f6 100644
                  "{ func_" in t or t.startswith("{ g_trampoline_fn"))
      return False
  
-@@ -894,6 +1354,11 @@ class PPULifter:
+@@ -894,6 +1356,11 @@ class PPULifter:
              prefix += "_"
          self.prefix = prefix
          self.weak_emit = bool(weak_emit)
@@ -1120,7 +1279,7 @@ index ab59cbee..fcfe40f6 100644
          # Cache for _range_insns: (instructions, len, ordered, addrs). Keyed by
          # the instruction-list identity so the FULL list (mid-function / serial
          # lift) is sorted+indexed once, not rescanned per call.
-@@ -1261,7 +1726,8 @@ class PPULifter:
+@@ -1261,7 +1728,8 @@ class PPULifter:
          "vupkhsb": ("up", "vmx_vupksb", 0), "vupklsb": ("up", "vmx_vupksb", 1),
          "vupkhsh": ("up", "vmx_vupksh", 0), "vupklsh": ("up", "vmx_vupksh", 1),
          **{m: "cmp" for m in ("vcmpequb vcmpequh vcmpequw vcmpgtub vcmpgtuh vcmpgtuw vcmpgtsb "
@@ -1130,7 +1289,7 @@ index ab59cbee..fcfe40f6 100644
      }
  
      # Opcode-4 names by XO (from PowerISA / RPCS3 PPUOpcodes.h); the router keys
-@@ -1295,11 +1761,13 @@ class PPULifter:
+@@ -1295,11 +1763,13 @@ class PPULifter:
          if form == "bF":   return f"{fn}({D}, {B}, ctx->vscr);"
          if form == "u":    return f"{fn}({D}, {B}, {va});"
          if form == "uS":   return f"{fn}({D}, {B}, {va}, &ctx->vscr);"
@@ -1147,7 +1306,7 @@ index ab59cbee..fcfe40f6 100644
          return None
  
      def _translate_xo_base(self, insn: Instruction, func: LiftedFunction) -> str:
-@@ -1764,14 +2232,14 @@ class PPULifter:
+@@ -1764,14 +2234,14 @@ class PPULifter:
              frd, ra_i, rb_i = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
              single = mn in ("lfsx", "lfsux")
              if mn.endswith("ux") and ra_i != "0":
@@ -1164,7 +1323,7 @@ index ab59cbee..fcfe40f6 100644
              else:
                  return f"{{ uint64_t tmp = vm_read64({ea}); memcpy(&ctx->fpr[{frd}], &tmp, 8); }}"
  
-@@ -1780,14 +2248,14 @@ class PPULifter:
+@@ -1780,14 +2250,14 @@ class PPULifter:
              # stfdx also contains 's' -- match single explicitly [fork eb5451b3]
              single = mn in ("stfsx", "stfsux")
              if mn.endswith("ux") and ra_i != "0":
@@ -1181,7 +1340,7 @@ index ab59cbee..fcfe40f6 100644
              else:
                  return f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); vm_write64({ea}, tmp); }}"
  
-@@ -1980,6 +2448,12 @@ class PPULifter:
+@@ -1980,6 +2450,12 @@ class PPULifter:
                              f"(void(*)(void*)){self.prefix}func_{tgt:08X}; return; }}")
                  if func.start_addr <= tgt < func.end_addr:
                      cond = self._branch_condition(mn, ops, insn.raw)
@@ -1194,7 +1353,7 @@ index ab59cbee..fcfe40f6 100644
                      return f"if ({cond}) goto loc_{tgt:08X};"
                  elif self._outside_code(tgt):
                      # Conditional branch to non-code: data misread as code.
-@@ -2146,8 +2620,7 @@ class PPULifter:
+@@ -2146,8 +2622,7 @@ class PPULifter:
              disp, base = _disp_base(ops[1])
              if disp is not None:
                  if mn in ("lfs", "lfsu"):
@@ -1204,7 +1363,7 @@ index ab59cbee..fcfe40f6 100644
                  else:
                      line = (f"{{ uint64_t tmp = vm_read64(ctx->gpr[{base}] + {disp}); "
                              f"memcpy(&ctx->fpr[{frd}], &tmp, 8); }}")
-@@ -2165,8 +2638,7 @@ class PPULifter:
+@@ -2165,8 +2640,7 @@ class PPULifter:
                  # store, corrupting the double (breaks fctidz+stfd+ld float->GPR
                  # idioms and any stored double). [ps3recomp fork JonathanDC64 eb5451b3]
                  if mn in ("stfs", "stfsu"):
@@ -1214,7 +1373,7 @@ index ab59cbee..fcfe40f6 100644
                  else:
                      line = (f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); "
                              f"vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}")
-@@ -2273,15 +2745,15 @@ class PPULifter:
+@@ -2273,15 +2747,15 @@ class PPULifter:
              frd = _reg_idx(ops[0])
              frb = _reg_idx(ops[1])
              if mn_base.endswith("s"):
@@ -1234,7 +1393,7 @@ index ab59cbee..fcfe40f6 100644
  
          if mn_base in ("fre", "fres"):
              frd = _reg_idx(ops[0])
-@@ -2832,42 +3304,26 @@ class PPULifter:
+@@ -2832,42 +3306,26 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              vc = int(ops[3][1:])
@@ -1281,7 +1440,7 @@ index ab59cbee..fcfe40f6 100644
  
          # VMX merge (vmrgh{b,h,w} / vmrgl{b,h,w}) -- interleave the HIGH (elements
          # 0..n/2-1) or LOW (n/2..n-1) half of vA and vB: vD = {a[k],b[k],a[k+1],
-@@ -2879,15 +3335,7 @@ class PPULifter:
+@@ -2879,15 +3337,7 @@ class PPULifter:
          # Temps handle vD aliasing vA/vB (`vmrghw v0,v0,v13`).
          if mn in ("vmrghb","vmrghh","vmrghw","vmrglb","vmrglh","vmrglw"):
              vd = int(ops[0][1:]); va = int(ops[1][1:]); vb = int(ops[2][1:])
@@ -1298,7 +1457,7 @@ index ab59cbee..fcfe40f6 100644
  
          # ------- VMX floating-point arithmetic -------
          # CRITICAL operand order: our disassembler (ppu_disasm.py VA-form, line
-@@ -2944,11 +3392,7 @@ class PPULifter:
+@@ -2944,11 +3394,7 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              vc = int(ops[3][1:])
@@ -1311,7 +1470,7 @@ index ab59cbee..fcfe40f6 100644
  
          # VMX compare (vcmpequw, vcmpeqfp, vcmpgefp, vcmpgtfp)
          # Float compares and vcmpequw. The dot forms set CR6 (8 = all lanes
-@@ -2981,9 +3425,7 @@ class PPULifter:
+@@ -2981,9 +3427,7 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              sh = int(ops[3])  # numeric shift count (disasm emits plain number)
@@ -1322,7 +1481,7 @@ index ab59cbee..fcfe40f6 100644
  
          # VMX integer multiply-accumulate
          if mn == "vmsumshm":
-@@ -3073,43 +3515,20 @@ class PPULifter:
+@@ -3073,43 +3517,20 @@ class PPULifter:
  
          if mn == "vand":
              # Bitwise, so element order does not matter -- no swap needed.
@@ -1370,7 +1529,7 @@ index ab59cbee..fcfe40f6 100644
  
          # Integer min/max
          for prefix in ("vmax", "vmin"):
-@@ -3167,15 +3586,7 @@ class PPULifter:
+@@ -3167,15 +3588,7 @@ class PPULifter:
              simm = int(ops[1]) if not ops[1].startswith("v") else int(ops[1][1:])
              # Sign extend 5-bit to appropriate type
              if simm > 15: simm -= 32
@@ -1387,7 +1546,7 @@ index ab59cbee..fcfe40f6 100644
  
          # Merge (vmrghb/h/w, vmrglb/h/w) — interleave elements
          if mn.startswith("vmrg"):
-@@ -3951,7 +4362,8 @@ class PPULifter:
+@@ -3951,7 +4364,8 @@ class PPULifter:
          if label:
              lines.append(f"/* {label} */")
          weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
@@ -1397,7 +1556,7 @@ index ab59cbee..fcfe40f6 100644
          for bline in _fuse_cr(func.body_lines):
              lines.append(f"    {bline}" if not bline.endswith(":") else bline)
  
-@@ -4191,9 +4603,41 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+@@ -4191,9 +4605,41 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
                          pass
          def _ends_block(x):     # a branch that does not return to the next insn
              return x.mnemonic.startswith('b') and x.mnemonic not in ('bl', 'bctrl', 'blrl')
@@ -1440,7 +1599,7 @@ index ab59cbee..fcfe40f6 100644
                  # back to the block's first insn: a branch target, or the insn
                  # right after another branch (fallthrough entry)
                  while k > 0 and seg[k].addr not in targets and not _ends_block(seg[k - 1]):
-@@ -4667,6 +5111,13 @@ def main() -> None:
+@@ -4667,6 +5113,13 @@ def main() -> None:
                          help="Emit lifted function definitions as weak symbols "
                               "so a port's idiomatic overrides (strong symbols "
                               "of the same name) shadow them at link time")
@@ -1454,7 +1613,7 @@ index ab59cbee..fcfe40f6 100644
      parser.add_argument("--hle-stubs", metavar="FILE", default=None,
                          help="EBOOT.imports.json ([{library,nid,stub}]). Each "
                               "import stub address is lifted as ps3_hle_call(nid) "
-@@ -5108,6 +5559,15 @@ def main() -> None:
+@@ -5108,6 +5561,15 @@ def main() -> None:
      print(f"Lifting {len(func_bounds)} functions...")
  
      lifter = PPULifter(prefix=args.symbol_prefix, weak_emit=args.weak)
