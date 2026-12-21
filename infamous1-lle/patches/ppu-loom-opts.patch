@@ -375,8 +375,94 @@ index 35052c67..c55e28f2 100644
  
  #ifdef __cplusplus
  }
+diff --git a/runtime/spu/spu_dispatch_mt.c b/runtime/spu/spu_dispatch_mt.c
+index c610dad5..69aacf1e 100644
+--- a/runtime/spu/spu_dispatch_mt.c
++++ b/runtime/spu/spu_dispatch_mt.c
+@@ -14,12 +14,14 @@
+  * image-23 cri hack, lookup miss diagnostics) falls back to the full resolver.
+  */
+ #include "spu_context.h"
++#include "spu_slot_verify.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+ typedef void (*spu_dispatch_fn)(spu_context*);
+ spu_dispatch_fn spu_lookup(uint32_t addr, int image_id);  /* spu_channels.c (exported) */
+ void spu_indirect_branch(spu_context* ctx);               /* full resolver in the lib */
++extern volatile uint32_t g_spu_reg_gen;                   /* spu_channels.c */
+ 
+ void spu_indirect_branch_mt(spu_context* ctx)
+ {
+@@ -29,8 +31,8 @@ void spu_indirect_branch_mt(spu_context* ctx)
+      * thread-local counter + small PC ring is race-free; a trace line prints
+      * every ~4M dispatches -- a healthy task finishes long before tripping. */
+     { static _Atomic int s_watch = -1;
+-      if (s_watch < 0) s_watch = getenv("PS3_SPU_PCWATCH") ? 1 : 0;
+-      if (s_watch) {
++      if (__builtin_expect(s_watch < 0, 0)) s_watch = getenv("PS3_SPU_PCWATCH") ? 1 : 0;
++      if (__builtin_expect(s_watch != 0, 0)) {
+           static _Thread_local unsigned long long n;
+           static _Thread_local uint32_t ring[8];
+           ring[n & 7] = pc;
+@@ -54,22 +56,48 @@ void spu_indirect_branch_mt(spu_context* ctx)
+                     pc == SPURS_PM_SELECT_WORKLOAD_LS))
+                   || pc == SPURS_TASKSET_PM_SYSCALL_LS
+                   || ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID;
+-    if (!special) {
++    if (__builtin_expect(!special, 1)) {
++        /* Per-context inline dispatch cache (same key & invalidation rules as
++         * spu_indirect_branch in spu_channels.c): avoids scanning all 16
++         * resident_code slots and calling out-of-line spu_lookup on hits. */
++        const uint32_t reg_gen = __atomic_load_n(&g_spu_reg_gen, __ATOMIC_ACQUIRE);
++        typeof(&ctx->ib_cache[0]) ce = &ctx->ib_cache[(pc >> 2) & (SPU_IB_CACHE_SIZE - 1)];
++        if (__builtin_expect(ce->fn && ce->pc == pc && ce->gen == ctx->ib_gen &&
++                             ce->reg_gen == reg_gen && ce->img == ctx->image_id &&
++                             ce->ovl == ctx->resident_ovl && ce->task == ctx->resident_task, 1)) {
++            const int cs = ce->slot;
++            if (__builtin_expect(cs < 0 || !spu_slot_word_stale(ctx, (unsigned)cs, pc), 1)) {
++                if (cs >= 0 && ctx->resident_code[cs].reloc) ctx->code_base = ctx->resident_code[cs].lsa;
++                ctx->pc = pc;
++                __attribute__((musttail)) return ce->fn(ctx);
++            }
++        }
+         /* Resident overlay first (mirrors the full resolver): streamed plugin
+          * code owns its LS range; base-image entries at the same address are
+          * stale bytes and must lose. */
+         spu_dispatch_fn fn = 0;
+-        int owned = 0;
+-        for (unsigned slot = 0; slot < 4; ++slot)
++        int owned = 0, owner_slot = -1, stale_seen = 0;
++        for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+             if (ctx->resident_code[slot].image_id &&
+                 pc - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+-                fn = spu_lookup(pc, ctx->resident_code[slot].image_id); owned = 1; break;
++                {
++                  if (spu_slot_word_stale(ctx, slot, pc)) { owned = -1; stale_seen = 1; continue; } }   /* not this slot's code */
++                owner_slot = (int)slot;
++                if (!ctx->resident_code[slot].reloc) fn = spu_lookup(pc, ctx->resident_code[slot].image_id);
++                else if ((fn = spu_lookup(pc - ctx->resident_code[slot].lsa, ctx->resident_code[slot].image_id)))
++                    ctx->code_base = ctx->resident_code[slot].lsa;
++                owned = 1; break;
+             }
+-        if (!owned && ctx->resident_ovl) fn = spu_lookup(pc, ctx->resident_ovl);
++        if (owned <= 0 && ctx->resident_ovl) fn = spu_lookup(pc, ctx->resident_ovl);   /* owned < 0: only stale slots */
+         if (!owned && !fn) fn = spu_lookup(pc, ctx->image_id);
+-        for (unsigned slot = 0; slot < 4 && !fn; ++slot)   /* resident module code outside its image */
+-            if (ctx->resident_code[slot].image_id) fn = spu_lookup(pc, ctx->resident_code[slot].image_id);
++        for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS && !fn && owned >= 0; ++slot)   /* resident module code outside its image */
++            if (ctx->resident_code[slot].image_id && !ctx->resident_code[slot].reloc) fn = spu_lookup(pc, ctx->resident_code[slot].image_id);
+         if (fn) {
++            if (!stale_seen) {
++                ce->pc = pc; ce->gen = ctx->ib_gen; ce->reg_gen = reg_gen;
++                ce->img = ctx->image_id; ce->ovl = ctx->resident_ovl; ce->task = ctx->resident_task;
++                ce->slot = owner_slot; ce->fn = fn;
++            }
+             ctx->pc = pc;
+             __attribute__((musttail)) return fn(ctx);
+         }
 diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
-index ab59cbee..371b628b 100644
+index ab59cbee..fcfe40f6 100644
 --- a/tools/ppu_lifter.py
 +++ b/tools/ppu_lifter.py
 @@ -157,59 +157,73 @@ extern uint8_t* vm_base;
@@ -475,7 +561,7 @@ index ab59cbee..371b628b 100644
  }
  #ifndef PPU_NO_INLINE_LOADS
  #define vm_read8(a)  vm_read8_inl(a)
-@@ -218,6 +232,177 @@ static inline uint64_t vm_read64_inl(uint64_t a)
+@@ -218,6 +232,187 @@ static inline uint64_t vm_read64_inl(uint64_t a)
  #define vm_read64(a) vm_read64_inl(a)
  #endif
  
@@ -622,38 +708,48 @@ index ab59cbee..371b628b 100644
 + * and vm_raw_st16 notifies SPU lock-line reservations if the line is reserved. */
 +#if defined(__aarch64__) && !defined(PPU_NO_VR_WIDE)
 +#  include <arm_neon.h>
-+PPU_ACC_INL void vm_raw_ld16(void* dst, uint64_t ea) {
-+    vst1q_u8((uint8_t*)dst, vld1q_u8(vm_base + (uint32_t)ea)); }
-+PPU_ACC_INL void vm_raw_st16(uint64_t ea, const void* src) {
++PPU_ACC_INL void vm_raw_ld16_vb(uint8_t* vb, void* dst, uint64_t ea) {
++    vst1q_u8((uint8_t*)dst, vld1q_u8(vb + (uint32_t)ea)); }
++PPU_ACC_INL void vm_raw_st16_vb(uint8_t* vb, uint64_t ea, const void* src) {
 +    const uint32_t a = (uint32_t)ea;
-+    vst1q_u8(vm_base + a, vld1q_u8((const uint8_t*)src));
++    vst1q_u8(vb + a, vld1q_u8((const uint8_t*)src));
 +    __atomic_signal_fence(__ATOMIC_SEQ_CST);
 +    if (__builtin_expect(vm_inl_coh(a), 0)) vm_store_coh_late(a, 16); }
 +#elif defined(__SSE4_1__) && defined(__x86_64__) && !defined(PPU_NO_VR_WIDE)
 +#  include <immintrin.h>
-+PPU_ACC_INL void vm_raw_ld16(void* dst, uint64_t ea) {
-+    _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)(vm_base + (uint32_t)ea))); }
-+PPU_ACC_INL void vm_raw_st16(uint64_t ea, const void* src) {
++PPU_ACC_INL void vm_raw_ld16_vb(uint8_t* vb, void* dst, uint64_t ea) {
++    _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)(vb + (uint32_t)ea))); }
++PPU_ACC_INL void vm_raw_st16_vb(uint8_t* vb, uint64_t ea, const void* src) {
 +    const uint32_t a = (uint32_t)ea;
-+    _mm_storeu_si128((__m128i*)(vm_base + a), _mm_loadu_si128((const __m128i*)src));
++    _mm_storeu_si128((__m128i*)(vb + a), _mm_loadu_si128((const __m128i*)src));
 +    __atomic_signal_fence(__ATOMIC_SEQ_CST);
 +    if (__builtin_expect(vm_inl_coh(a), 0)) vm_store_coh_late(a, 16); }
 +#else
-+PPU_ACC_INL void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
-+    uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
++PPU_ACC_INL void vm_raw_ld16_vb(uint8_t* vb, void* dst, uint64_t ea) {   /* quadword-aligned */
++    const uint32_t a = (uint32_t)ea;
++    uint64_t lo, hi;
++    if (!((uintptr_t)(vb + a) & 7u)) {
++        lo = __atomic_load_n((const uint64_t*)(vb + a), __ATOMIC_RELAXED);
++        hi = __atomic_load_n((const uint64_t*)(vb + a + 8), __ATOMIC_RELAXED);
++    } else { memcpy(&lo, vb + a, 8); memcpy(&hi, vb + a + 8, 8); }
 +    memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
-+PPU_ACC_INL void vm_raw_st16(uint64_t ea, const void* src) {
++PPU_ACC_INL void vm_raw_st16_vb(uint8_t* vb, uint64_t ea, const void* src) {
 +    const uint32_t a = (uint32_t)ea;
 +    uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
-+    VM_RAW_ST(uint64_t, a, lo); VM_RAW_ST(uint64_t, a + 8, hi);
++    if (!((uintptr_t)(vb + a) & 7u)) {
++        __atomic_store_n((uint64_t*)(vb + a), lo, __ATOMIC_RELAXED);
++        __atomic_store_n((uint64_t*)(vb + a + 8), hi, __ATOMIC_RELAXED);
++    } else { memcpy(vb + a, &lo, 8); memcpy(vb + a + 8, &hi, 8); }
 +    __atomic_signal_fence(__ATOMIC_SEQ_CST);
 +    if (__builtin_expect(vm_inl_coh(a), 0)) vm_store_coh_late(a, 16); }
 +#endif
++PPU_ACC_INL void vm_raw_ld16(void* dst, uint64_t ea) { vm_raw_ld16_vb(vm_base, dst, ea); }
++PPU_ACC_INL void vm_raw_st16(uint64_t ea, const void* src) { vm_raw_st16_vb(vm_base, ea, src); }
 +
  /* Syscall handler */
  #ifdef __cplusplus
  extern "C"
-@@ -236,6 +421,14 @@ void lv2_syscall(ppu_context* ctx);
+@@ -236,6 +431,14 @@ void lv2_syscall(ppu_context* ctx);
  #  endif
  #endif
  
@@ -668,7 +764,7 @@ index ab59cbee..371b628b 100644
  /* Function table (defined in the generated source, sentinel-terminated).
   * The game project's indirect-call dispatcher builds its lookup from this. */
  typedef struct { uint64_t addr; void (*func)(ppu_context*); const char* name; } func_entry;
-@@ -257,6 +450,32 @@ SOURCE_PREAMBLE = """\
+@@ -257,6 +460,34 @@ SOURCE_PREAMBLE = """\
  #include <string.h>
  #include <math.h>
  
@@ -684,6 +780,8 @@ index ab59cbee..371b628b 100644
 +#  define vm_read16(a) vm_read16_mm(&_ppu_mm, (a))
 +#  define vm_read32(a) vm_read32_mm(&_ppu_mm, (a))
 +#  define vm_read64(a) vm_read64_mm(&_ppu_mm, (a))
++#  define vm_raw_ld16(dst, ea) vm_raw_ld16_vb(_ppu_mm.vb, (dst), (ea))
++#  define vm_raw_st16(ea, src) vm_raw_st16_vb(_ppu_mm.vb, (ea), (src))
 +#  ifndef PPU_NO_INLINE_STORES
 +#    undef vm_write8
 +#    undef vm_write16
@@ -701,7 +799,7 @@ index ab59cbee..371b628b 100644
  /* Float->int conversion per Book I 4.6.7: SATURATE out-of-range (positive
   * overflow => max, negative => min, NaN => min) and honor the rounding mode
   * (rn=1: FPSCR default round-to-nearest-even via nearbyint; rn=0: the z
-@@ -303,10 +522,12 @@ static inline double ppu_fp_default_qnan(void)
+@@ -303,10 +534,12 @@ static inline double ppu_fp_default_qnan(void)
  }
  static inline double ppu_fp_bin(double a, double b, double r)
  {
@@ -716,7 +814,7 @@ index ab59cbee..371b628b 100644
  }
  static inline double ppu_fadd(double a, double b) { return ppu_fp_bin(a, b, a + b); }
  static inline double ppu_fsub(double a, double b) { return ppu_fp_bin(a, b, a - b); }
-@@ -316,12 +537,12 @@ static inline double ppu_fdiv(double a, double b) { return ppu_fp_bin(a, b, a /
+@@ -316,12 +549,12 @@ static inline double ppu_fdiv(double a, double b) { return ppu_fp_bin(a, b, a /
   * NaN priority: FRA, FRB, FRC (negations never apply to propagated NaNs). */
  static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int neg_res)
  {
@@ -732,7 +830,7 @@ index ab59cbee..371b628b 100644
  }
  /* Round to single: the result must be representable in single format, NaNs
   * included -- their payload is truncated to the single fraction (as RPCS3). */
-@@ -342,6 +563,92 @@ static inline double ppu_frsp(double b)
+@@ -342,6 +575,92 @@ static inline double ppu_frsp(double b)
      }
      return (double)(float)b;
  }
@@ -825,7 +923,7 @@ index ab59cbee..371b628b 100644
  /* FPSCR (Book I 4.2.2), big-endian bit n = 1u << (31 - n). FEX (1) and VX (2)
   * are summaries and never written directly: VX = OR of the VX* bits (7-12,
   * 21-23), FEX = OR of each exception bit ANDed with its enable (VX/VE, OX/OE,
-@@ -382,6 +689,121 @@ static inline uint32_t ppu_mcrfs(ppu_context* ctx, int bfa)
+@@ -382,6 +701,121 @@ static inline uint32_t ppu_mcrfs(ppu_context* ctx, int bfa)
      return field;
  }
  
@@ -947,7 +1045,7 @@ index ab59cbee..371b628b 100644
  /* AltiVec register byte order: ctx->vr holds RAW big-endian guest bytes (lvx is
   * a plain 16-byte memcpy). Byte/word MOVE ops (vperm, vmrgh*, vsldoi, vspltw)
   * operate on those bytes directly and are endian-correct. But ops that
-@@ -393,18 +815,42 @@ static inline uint32_t ppu_vbswap32(uint32_t x) {
+@@ -393,18 +827,42 @@ static inline uint32_t ppu_vbswap32(uint32_t x) {
      return (x >> 24) | ((x >> 8) & 0xFF00u) | ((x << 8) & 0xFF0000u) | (x << 24);
  }
  static inline void ppu_vldf4(const void* v, float o[4]) {
@@ -990,7 +1088,7 @@ index ab59cbee..371b628b 100644
      uint8_t* p = (uint8_t*)v;
      for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
  }
-@@ -810,7 +1256,9 @@ _MAX_MID_TAIL = 0x6000
+@@ -810,7 +1268,9 @@ _MAX_MID_TAIL = 0x6000
  
  def _last_line_is_terminator(body_lines: list[str]) -> bool:
      """True if the function's last instruction is an unconditional terminator
@@ -1001,7 +1099,7 @@ index ab59cbee..371b628b 100644
      for line in reversed(body_lines):
          s = line.strip()
          if not s or s.endswith(":") or s.startswith("loc_") and s.endswith(": ;"):
-@@ -825,7 +1273,7 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
+@@ -825,7 +1285,7 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
          if t.startswith("if ("):
              return False
          return (t.startswith("return") or "goto " in t or
@@ -1010,7 +1108,7 @@ index ab59cbee..371b628b 100644
                  "{ func_" in t or t.startswith("{ g_trampoline_fn"))
      return False
  
-@@ -894,6 +1342,11 @@ class PPULifter:
+@@ -894,6 +1354,11 @@ class PPULifter:
              prefix += "_"
          self.prefix = prefix
          self.weak_emit = bool(weak_emit)
@@ -1022,7 +1120,7 @@ index ab59cbee..371b628b 100644
          # Cache for _range_insns: (instructions, len, ordered, addrs). Keyed by
          # the instruction-list identity so the FULL list (mid-function / serial
          # lift) is sorted+indexed once, not rescanned per call.
-@@ -1261,7 +1714,8 @@ class PPULifter:
+@@ -1261,7 +1726,8 @@ class PPULifter:
          "vupkhsb": ("up", "vmx_vupksb", 0), "vupklsb": ("up", "vmx_vupksb", 1),
          "vupkhsh": ("up", "vmx_vupksh", 0), "vupklsh": ("up", "vmx_vupksh", 1),
          **{m: "cmp" for m in ("vcmpequb vcmpequh vcmpequw vcmpgtub vcmpgtuh vcmpgtuw vcmpgtsb "
@@ -1032,7 +1130,7 @@ index ab59cbee..371b628b 100644
      }
  
      # Opcode-4 names by XO (from PowerISA / RPCS3 PPUOpcodes.h); the router keys
-@@ -1295,11 +1749,13 @@ class PPULifter:
+@@ -1295,11 +1761,13 @@ class PPULifter:
          if form == "bF":   return f"{fn}({D}, {B}, ctx->vscr);"
          if form == "u":    return f"{fn}({D}, {B}, {va});"
          if form == "uS":   return f"{fn}({D}, {B}, {va}, &ctx->vscr);"
@@ -1049,7 +1147,7 @@ index ab59cbee..371b628b 100644
          return None
  
      def _translate_xo_base(self, insn: Instruction, func: LiftedFunction) -> str:
-@@ -1764,14 +2220,14 @@ class PPULifter:
+@@ -1764,14 +2232,14 @@ class PPULifter:
              frd, ra_i, rb_i = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
              single = mn in ("lfsx", "lfsux")
              if mn.endswith("ux") and ra_i != "0":
@@ -1066,7 +1164,7 @@ index ab59cbee..371b628b 100644
              else:
                  return f"{{ uint64_t tmp = vm_read64({ea}); memcpy(&ctx->fpr[{frd}], &tmp, 8); }}"
  
-@@ -1780,14 +2236,14 @@ class PPULifter:
+@@ -1780,14 +2248,14 @@ class PPULifter:
              # stfdx also contains 's' -- match single explicitly [fork eb5451b3]
              single = mn in ("stfsx", "stfsux")
              if mn.endswith("ux") and ra_i != "0":
@@ -1083,7 +1181,7 @@ index ab59cbee..371b628b 100644
              else:
                  return f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); vm_write64({ea}, tmp); }}"
  
-@@ -1980,6 +2436,12 @@ class PPULifter:
+@@ -1980,6 +2448,12 @@ class PPULifter:
                              f"(void(*)(void*)){self.prefix}func_{tgt:08X}; return; }}")
                  if func.start_addr <= tgt < func.end_addr:
                      cond = self._branch_condition(mn, ops, insn.raw)
@@ -1096,7 +1194,7 @@ index ab59cbee..371b628b 100644
                      return f"if ({cond}) goto loc_{tgt:08X};"
                  elif self._outside_code(tgt):
                      # Conditional branch to non-code: data misread as code.
-@@ -2146,8 +2608,7 @@ class PPULifter:
+@@ -2146,8 +2620,7 @@ class PPULifter:
              disp, base = _disp_base(ops[1])
              if disp is not None:
                  if mn in ("lfs", "lfsu"):
@@ -1106,7 +1204,7 @@ index ab59cbee..371b628b 100644
                  else:
                      line = (f"{{ uint64_t tmp = vm_read64(ctx->gpr[{base}] + {disp}); "
                              f"memcpy(&ctx->fpr[{frd}], &tmp, 8); }}")
-@@ -2165,8 +2626,7 @@ class PPULifter:
+@@ -2165,8 +2638,7 @@ class PPULifter:
                  # store, corrupting the double (breaks fctidz+stfd+ld float->GPR
                  # idioms and any stored double). [ps3recomp fork JonathanDC64 eb5451b3]
                  if mn in ("stfs", "stfsu"):
@@ -1116,7 +1214,7 @@ index ab59cbee..371b628b 100644
                  else:
                      line = (f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); "
                              f"vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}")
-@@ -2273,15 +2733,15 @@ class PPULifter:
+@@ -2273,15 +2745,15 @@ class PPULifter:
              frd = _reg_idx(ops[0])
              frb = _reg_idx(ops[1])
              if mn_base.endswith("s"):
@@ -1136,7 +1234,7 @@ index ab59cbee..371b628b 100644
  
          if mn_base in ("fre", "fres"):
              frd = _reg_idx(ops[0])
-@@ -2832,42 +3292,26 @@ class PPULifter:
+@@ -2832,42 +3304,26 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              vc = int(ops[3][1:])
@@ -1183,7 +1281,7 @@ index ab59cbee..371b628b 100644
  
          # VMX merge (vmrgh{b,h,w} / vmrgl{b,h,w}) -- interleave the HIGH (elements
          # 0..n/2-1) or LOW (n/2..n-1) half of vA and vB: vD = {a[k],b[k],a[k+1],
-@@ -2879,15 +3323,7 @@ class PPULifter:
+@@ -2879,15 +3335,7 @@ class PPULifter:
          # Temps handle vD aliasing vA/vB (`vmrghw v0,v0,v13`).
          if mn in ("vmrghb","vmrghh","vmrghw","vmrglb","vmrglh","vmrglw"):
              vd = int(ops[0][1:]); va = int(ops[1][1:]); vb = int(ops[2][1:])
@@ -1200,7 +1298,7 @@ index ab59cbee..371b628b 100644
  
          # ------- VMX floating-point arithmetic -------
          # CRITICAL operand order: our disassembler (ppu_disasm.py VA-form, line
-@@ -2944,11 +3380,7 @@ class PPULifter:
+@@ -2944,11 +3392,7 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              vc = int(ops[3][1:])
@@ -1213,7 +1311,7 @@ index ab59cbee..371b628b 100644
  
          # VMX compare (vcmpequw, vcmpeqfp, vcmpgefp, vcmpgtfp)
          # Float compares and vcmpequw. The dot forms set CR6 (8 = all lanes
-@@ -2981,9 +3413,7 @@ class PPULifter:
+@@ -2981,9 +3425,7 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              sh = int(ops[3])  # numeric shift count (disasm emits plain number)
@@ -1224,7 +1322,7 @@ index ab59cbee..371b628b 100644
  
          # VMX integer multiply-accumulate
          if mn == "vmsumshm":
-@@ -3073,43 +3503,20 @@ class PPULifter:
+@@ -3073,43 +3515,20 @@ class PPULifter:
  
          if mn == "vand":
              # Bitwise, so element order does not matter -- no swap needed.
@@ -1272,7 +1370,7 @@ index ab59cbee..371b628b 100644
  
          # Integer min/max
          for prefix in ("vmax", "vmin"):
-@@ -3167,15 +3574,7 @@ class PPULifter:
+@@ -3167,15 +3586,7 @@ class PPULifter:
              simm = int(ops[1]) if not ops[1].startswith("v") else int(ops[1][1:])
              # Sign extend 5-bit to appropriate type
              if simm > 15: simm -= 32
@@ -1289,7 +1387,7 @@ index ab59cbee..371b628b 100644
  
          # Merge (vmrghb/h/w, vmrglb/h/w) — interleave elements
          if mn.startswith("vmrg"):
-@@ -3951,7 +4350,8 @@ class PPULifter:
+@@ -3951,7 +4362,8 @@ class PPULifter:
          if label:
              lines.append(f"/* {label} */")
          weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
@@ -1299,7 +1397,7 @@ index ab59cbee..371b628b 100644
          for bline in _fuse_cr(func.body_lines):
              lines.append(f"    {bline}" if not bline.endswith(":") else bline)
  
-@@ -4191,9 +4591,41 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+@@ -4191,9 +4603,41 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
                          pass
          def _ends_block(x):     # a branch that does not return to the next insn
              return x.mnemonic.startswith('b') and x.mnemonic not in ('bl', 'bctrl', 'blrl')
@@ -1342,7 +1440,7 @@ index ab59cbee..371b628b 100644
                  # back to the block's first insn: a branch target, or the insn
                  # right after another branch (fallthrough entry)
                  while k > 0 and seg[k].addr not in targets and not _ends_block(seg[k - 1]):
-@@ -4667,6 +5099,13 @@ def main() -> None:
+@@ -4667,6 +5111,13 @@ def main() -> None:
                          help="Emit lifted function definitions as weak symbols "
                               "so a port's idiomatic overrides (strong symbols "
                               "of the same name) shadow them at link time")
@@ -1356,7 +1454,7 @@ index ab59cbee..371b628b 100644
      parser.add_argument("--hle-stubs", metavar="FILE", default=None,
                          help="EBOOT.imports.json ([{library,nid,stub}]). Each "
                               "import stub address is lifted as ps3_hle_call(nid) "
-@@ -5108,6 +5547,15 @@ def main() -> None:
+@@ -5108,6 +5559,15 @@ def main() -> None:
      print(f"Lifting {len(func_bounds)} functions...")
  
      lifter = PPULifter(prefix=args.symbol_prefix, weak_emit=args.weak)
