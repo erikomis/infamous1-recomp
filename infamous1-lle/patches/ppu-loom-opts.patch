@@ -1,5 +1,5 @@
 diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
-index 35052c67..d72b9bdf 100644
+index 35052c67..c55e28f2 100644
 --- a/runtime/ppu/ppu_vmx.h
 +++ b/runtime/ppu/ppu_vmx.h
 @@ -60,7 +60,18 @@ VMX_INL uint32_t vmx_sat_u(int64_t x, int64_t hi, uint32_t* vscr) {
@@ -21,8 +21,44 @@ index 35052c67..d72b9bdf 100644
      return ((vscr & VMX_NJ) && (x & 0x7F800000u) == 0) ? (x & 0x80000000u) : x;
  }
  VMX_INL int vmx_isnan(uint32_t x) { return (x & 0x7FFFFFFFu) > 0x7F800000u; }
-@@ -101,12 +112,36 @@ VMX_BIN(vmx_vsrah, 8, vmx_h, vmx_sh, (uint16_t)((int16_t)x >> (y & 15)))
+@@ -89,24 +100,69 @@ VMX_INL void vmx_sb(uint8_t* v, int i, uint8_t x) { v[i] = x; }
+ /* rotates / shifts: count from the low bits of the matching element of B */
+ VMX_BIN(vmx_vrlb, 16, vmx_b, vmx_sb, (uint8_t)((x << (y & 7)) | (x >> ((8 - (y & 7)) & 7))))
+ VMX_BIN(vmx_vrlh, 8, vmx_h, vmx_sh, (uint16_t)((x << (y & 15)) | (x >> ((16 - (y & 15)) & 15))))
+-VMX_BIN(vmx_vrlw, 4, vmx_w, vmx_sw, (uint32_t)((x << (y & 31)) | (x >> ((32 - (y & 31)) & 31))))
+ VMX_BIN(vmx_vslb, 16, vmx_b, vmx_sb, (uint8_t)(x << (y & 7)))
+ VMX_BIN(vmx_vslh, 8, vmx_h, vmx_sh, (uint16_t)(x << (y & 15)))
+-VMX_BIN(vmx_vslw, 4, vmx_w, vmx_sw, (uint32_t)(x << (y & 31)))
+ VMX_BIN(vmx_vsrb, 16, vmx_b, vmx_sb, (uint8_t)(x >> (y & 7)))
+ VMX_BIN(vmx_vsrh, 8, vmx_h, vmx_sh, (uint16_t)(x >> (y & 15)))
+-VMX_BIN(vmx_vsrw, 4, vmx_w, vmx_sw, (uint32_t)(x >> (y & 31)))
+ VMX_BIN(vmx_vsrab, 16, vmx_b, vmx_sb, (uint8_t)((int8_t)x >> (y & 7)))
+ VMX_BIN(vmx_vsrah, 8, vmx_h, vmx_sh, (uint16_t)((int16_t)x >> (y & 15)))
++#if defined(__aarch64__) && !defined(PPU_FP_AUDIT) && !defined(PPU_VMX_NO_NEON)
++#include <arm_neon.h>
++VMX_INL void vmx_vslw(VMX_D, VMX_A, VMX_B) {
++    const uint32x4_t x = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)a_)));
++    const int32x4_t  s = vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)b_))), vdupq_n_u32(31)));
++    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_u32(vshlq_u32(x, s)))); }
++VMX_INL void vmx_vsrw(VMX_D, VMX_A, VMX_B) {
++    const uint32x4_t x = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)a_)));
++    const int32x4_t  s = vnegq_s32(vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)b_))), vdupq_n_u32(31))));
++    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_u32(vshlq_u32(x, s)))); }
++VMX_INL void vmx_vsraw(VMX_D, VMX_A, VMX_B) {
++    const int32x4_t x = vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)a_)));
++    const int32x4_t s = vnegq_s32(vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)b_))), vdupq_n_u32(31))));
++    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_s32(vshlq_s32(x, s)))); }
++VMX_INL void vmx_vrlw(VMX_D, VMX_A, VMX_B) {
++    const uint32x4_t x = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)a_)));
++    const int32x4_t  s = vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)b_))), vdupq_n_u32(31)));
++    const int32x4_t rs = vnegq_s32(vandq_s32(vsubq_s32(vdupq_n_s32(32), s), vdupq_n_s32(31)));
++    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_u32(vorrq_u32(vshlq_u32(x, s), vshlq_u32(x, rs))))); }
++#else
++VMX_BIN(vmx_vrlw, 4, vmx_w, vmx_sw, (uint32_t)((x << (y & 31)) | (x >> ((32 - (y & 31)) & 31))))
++VMX_BIN(vmx_vslw, 4, vmx_w, vmx_sw, (uint32_t)(x << (y & 31)))
++VMX_BIN(vmx_vsrw, 4, vmx_w, vmx_sw, (uint32_t)(x >> (y & 31)))
  VMX_BIN(vmx_vsraw, 4, vmx_w, vmx_sw, (uint32_t)((int32_t)x >> (y & 31)))
++#endif
  
  /* averages: (a + b + 1) >> 1 without overflow */
 +#if defined(__aarch64__) && !defined(PPU_FP_AUDIT) && !defined(PPU_VMX_NO_NEON)
@@ -58,7 +94,7 @@ index 35052c67..d72b9bdf 100644
  
  /* carry / borrow out */
  VMX_BIN(vmx_vaddcuw, 4, vmx_w, vmx_sw, (uint32_t)((x + y) >> 32))
-@@ -270,11 +305,91 @@ VMX_INL float vmx_minf(float x, float y) {
+@@ -270,11 +326,91 @@ VMX_INL float vmx_minf(float x, float y) {
      if (x == 0 && y == 0) return signbit(x) ? x : y;      /* min(-0,+0) = -0 */
      return x < y ? x : y;
  }
@@ -150,7 +186,7 @@ index 35052c67..d72b9bdf 100644
  VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
      for (int i = 0; i < 4; i++) {
          float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
-@@ -285,6 +400,8 @@ VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_
+@@ -285,22 +421,72 @@ VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_
          float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
                z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
          vmx_sw(r, i, vmx_flush(vmx_fix(vmx_u(-fmaf(x, z, -y))), vscr)); } VMX_OUT; }
@@ -159,8 +195,20 @@ index 35052c67..d72b9bdf 100644
  
  #define VMX_FUN(name, expr, flush_in, nanmode) \
  VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; \
-@@ -295,10 +412,25 @@ VMX_FUN(vmx_vrefp, 1.0f / f, 1, 2)
+     for (int i = 0; i < 4; i++) { uint32_t y = vmx_w(b, i); if (flush_in) y = vmx_flush(y, vscr); \
+         float f = vmx_f(y); uint32_t z = vmx_u(expr); \
+         vmx_sw(r, i, nanmode == 2 ? vmx_flush(vmx_vnan1(z, y), vscr) : vmx_fix(z)); } VMX_OUT; }
++#ifdef VMX_NEON
++VMX_INL void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) {
++    const uint32x4_t y = vmx_n_flush(vmx_n_ld(b_), vscr);
++    vmx_n_st(d_, vmx_n_flush(vmx_n_nan1(vmx_n_u(vdivq_f32(vdupq_n_f32(1.0f), vmx_n_f(y))), y), vscr)); }
++VMX_INL void vmx_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) {
++    const uint32x4_t y = vmx_n_flush(vmx_n_ld(b_), vscr);
++    vmx_n_st(d_, vmx_n_flush(vmx_n_nan1(vmx_n_u(vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(vmx_n_f(y)))), y), vscr)); }
++#else
+ VMX_FUN(vmx_vrefp, 1.0f / f, 1, 2)
  VMX_FUN(vmx_vrsqrtefp, 1.0f / sqrtf(f), 1, 2)
++#endif
  VMX_FUN(vmx_vexptefp, exp2f(f), 0, 1)
  VMX_FUN(vmx_vlogefp, log2f(f), 0, 1)
 +#ifdef VMX_NEON
@@ -184,8 +232,42 @@ index 35052c67..d72b9bdf 100644
 +#endif
  
  /* int <-> float with a 2^uimm scale */
++#ifdef VMX_NEON
++VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) {
++    float32x4_t f = vcvtq_f32_u32(vmx_n_ld(b_));
++    if (uimm) f = vmulq_f32(f, vdupq_n_f32(vmx_f((127u - (uimm & 31u)) << 23)));
++    vmx_n_st(d_, vmx_n_u(f)); }
++VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) {
++    float32x4_t f = vcvtq_f32_s32(vreinterpretq_s32_u32(vmx_n_ld(b_)));
++    if (uimm) f = vmulq_f32(f, vdupq_n_f32(vmx_f((127u - (uimm & 31u)) << 23)));
++    vmx_n_st(d_, vmx_n_u(f)); }
++VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) {
++    float32x4_t f = vmx_n_f(vmx_n_ld(b_));
++    if (uimm) f = vmulq_f32(f, vdupq_n_f32(vmx_f((127u + (uimm & 31u)) << 23)));
++    const uint32x4_t sat = vorrq_u32(vcltq_f32(f, vdupq_n_f32(-2147483648.0f)),
++                                     vcgeq_f32(f, vdupq_n_f32(2147483648.0f)));
++    if (__builtin_expect(vmaxvq_u32(sat) != 0, 0)) *vscr |= VMX_SAT;
++    vmx_n_st(d_, vreinterpretq_u32_s32(vcvtq_s32_f32(f))); }
++VMX_INL void vmx_vctuxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) {
++    float32x4_t f = vmx_n_f(vmx_n_ld(b_));
++    if (uimm) f = vmulq_f32(f, vdupq_n_f32(vmx_f((127u + (uimm & 31u)) << 23)));
++    const uint32x4_t sat = vorrq_u32(vcltq_f32(f, vdupq_n_f32(0.0f)),
++                                     vcgeq_f32(f, vdupq_n_f32(4294967296.0f)));
++    if (__builtin_expect(vmaxvq_u32(sat) != 0, 0)) *vscr |= VMX_SAT;
++    vmx_n_st(d_, vcvtq_u32_f32(f)); }
++#else
  VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
-@@ -328,6 +460,47 @@ VMX_INL uint32_t name(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int all = 1, none =
+     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
+ VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+@@ -319,6 +505,7 @@ VMX_INL void vmx_vctuxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uin
+         else if (f >= 4294967296.0f) { v = 0xFFFFFFFFu; *vscr |= VMX_SAT; }
+         else v = (uint32_t)f;
+         vmx_sw(r, i, v); } VMX_OUT; }
++#endif
+ 
+ /* ---- compares; record forms return the CR6 nibble [all, 0, none, 0] ---- */
+ #define VMX_CMP(name, cnt, get, set, test) \
+@@ -328,6 +515,47 @@ VMX_INL uint32_t name(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int all = 1, none =
  VMX_INL void vmx_sb64(uint8_t* v, int i, uint64_t x) { v[i] = (uint8_t)x; }
  VMX_INL void vmx_sh64(uint8_t* v, int i, uint64_t x) { vmx_sh(v, i, (uint16_t)x); }
  VMX_INL void vmx_sw64(uint8_t* v, int i, uint64_t x) { vmx_sw(v, i, (uint32_t)x); }
@@ -233,7 +315,7 @@ index 35052c67..d72b9bdf 100644
  VMX_CMP(vmx_vcmpequb, 16, vmx_b, vmx_sb64, x == y)
  VMX_CMP(vmx_vcmpequh, 8, vmx_h, vmx_sh64, x == y)
  VMX_CMP(vmx_vcmpequw, 4, vmx_w, vmx_sw64, x == y)
-@@ -337,14 +510,54 @@ VMX_CMP(vmx_vcmpgtuw, 4, vmx_w, vmx_sw64, x > y)
+@@ -337,14 +565,54 @@ VMX_CMP(vmx_vcmpgtuw, 4, vmx_w, vmx_sw64, x > y)
  VMX_CMP(vmx_vcmpgtsb, 16, vmx_b, vmx_sb64, (int8_t)x > (int8_t)y)
  VMX_CMP(vmx_vcmpgtsh, 8, vmx_h, vmx_sh64, (int16_t)x > (int16_t)y)
  VMX_CMP(vmx_vcmpgtsw, 4, vmx_w, vmx_sw64, (int32_t)x > (int32_t)y)
@@ -294,7 +376,7 @@ index 35052c67..d72b9bdf 100644
  #ifdef __cplusplus
  }
 diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
-index ab59cbee..d43a517a 100644
+index ab59cbee..371b628b 100644
 --- a/tools/ppu_lifter.py
 +++ b/tools/ppu_lifter.py
 @@ -157,59 +157,73 @@ extern uint8_t* vm_base;
@@ -743,7 +825,7 @@ index ab59cbee..d43a517a 100644
  /* FPSCR (Book I 4.2.2), big-endian bit n = 1u << (31 - n). FEX (1) and VX (2)
   * are summaries and never written directly: VX = OR of the VX* bits (7-12,
   * 21-23), FEX = OR of each exception bit ANDed with its enable (VX/VE, OX/OE,
-@@ -382,6 +689,85 @@ static inline uint32_t ppu_mcrfs(ppu_context* ctx, int bfa)
+@@ -382,6 +689,121 @@ static inline uint32_t ppu_mcrfs(ppu_context* ctx, int bfa)
      return field;
  }
  
@@ -771,6 +853,15 @@ index ab59cbee..d43a517a 100644
 +#  define PPU_VMRGLH(D, A, B) { vst1q_u16((uint16_t*)&ctx->vr[D], vzip2q_u16(vld1q_u16((const uint16_t*)&ctx->vr[A]), vld1q_u16((const uint16_t*)&ctx->vr[B]))); }
 +#  define PPU_VMRGHW(D, A, B) { vst1q_u32((uint32_t*)&ctx->vr[D], vzip1q_u32(vld1q_u32((const uint32_t*)&ctx->vr[A]), vld1q_u32((const uint32_t*)&ctx->vr[B]))); }
 +#  define PPU_VMRGLW(D, A, B) { vst1q_u32((uint32_t*)&ctx->vr[D], vzip2q_u32(vld1q_u32((const uint32_t*)&ctx->vr[A]), vld1q_u32((const uint32_t*)&ctx->vr[B]))); }
++#  define PPU_VADDUBM(D, A, B) { PPU_VR_ST(D, vaddq_u8(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#  define PPU_VSUBUBM(D, A, B) { PPU_VR_ST(D, vsubq_u8(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#  define PPU_VADDUHM(D, A, B) { PPU_VR_ST(D, vrev16q_u8(vreinterpretq_u8_u16(vaddq_u16(vreinterpretq_u16_u8(vrev16q_u8(PPU_VR_LD(A))), vreinterpretq_u16_u8(vrev16q_u8(PPU_VR_LD(B))))))); }
++#  define PPU_VSUBUHM(D, A, B) { PPU_VR_ST(D, vrev16q_u8(vreinterpretq_u8_u16(vsubq_u16(vreinterpretq_u16_u8(vrev16q_u8(PPU_VR_LD(A))), vreinterpretq_u16_u8(vrev16q_u8(PPU_VR_LD(B))))))); }
++#  define PPU_VADDUWM(D, A, B) { PPU_VR_ST(D, vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(vrev32q_u8(PPU_VR_LD(A))), vreinterpretq_u32_u8(vrev32q_u8(PPU_VR_LD(B))))))); }
++#  define PPU_VSUBUWM(D, A, B) { PPU_VR_ST(D, vrev32q_u8(vreinterpretq_u8_u32(vsubq_u32(vreinterpretq_u32_u8(vrev32q_u8(PPU_VR_LD(A))), vreinterpretq_u32_u8(vrev32q_u8(PPU_VR_LD(B))))))); }
++#  define PPU_VSPLTISB(D, V) { PPU_VR_ST(D, vdupq_n_u8((uint8_t)(V))); }
++#  define PPU_VSPLTISH(D, V) { vst1q_u16((uint16_t*)&ctx->vr[D], vdupq_n_u16(__builtin_bswap16((uint16_t)(int16_t)(V)))); }
++#  define PPU_VSPLTISW(D, V) { vst1q_u32((uint32_t*)&ctx->vr[D], vdupq_n_u32(__builtin_bswap32((uint32_t)(int32_t)(V)))); }
 +#elif defined(__SSE4_1__) && defined(__x86_64__) && !defined(PPU_NO_VR_WIDE)
 +#  define PPU_VR_WIDE 1
 +#  define PPU_VR_LD(i)     _mm_loadu_si128((const __m128i*)&ctx->vr[i])
@@ -793,6 +884,19 @@ index ab59cbee..d43a517a 100644
 +#  define PPU_VMRGLH(D, A, B) { PPU_VR_ST(D, _mm_unpackhi_epi16(PPU_VR_LD(A), PPU_VR_LD(B))); }
 +#  define PPU_VMRGHW(D, A, B) { PPU_VR_ST(D, _mm_unpacklo_epi32(PPU_VR_LD(A), PPU_VR_LD(B))); }
 +#  define PPU_VMRGLW(D, A, B) { PPU_VR_ST(D, _mm_unpackhi_epi32(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#  define PPU_VADDUBM(D, A, B) { PPU_VR_ST(D, _mm_add_epi8(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#  define PPU_VSUBUBM(D, A, B) { PPU_VR_ST(D, _mm_sub_epi8(PPU_VR_LD(A), PPU_VR_LD(B))); }
++#  define PPU_VADDUHM(D, A, B) { __m128i _m = _mm_setr_epi8(1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14); \\
++     PPU_VR_ST(D, _mm_shuffle_epi8(_mm_add_epi16(_mm_shuffle_epi8(PPU_VR_LD(A), _m), _mm_shuffle_epi8(PPU_VR_LD(B), _m)), _m)); }
++#  define PPU_VSUBUHM(D, A, B) { __m128i _m = _mm_setr_epi8(1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14); \\
++     PPU_VR_ST(D, _mm_shuffle_epi8(_mm_sub_epi16(_mm_shuffle_epi8(PPU_VR_LD(A), _m), _mm_shuffle_epi8(PPU_VR_LD(B), _m)), _m)); }
++#  define PPU_VADDUWM(D, A, B) { __m128i _m = _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12); \\
++     PPU_VR_ST(D, _mm_shuffle_epi8(_mm_add_epi32(_mm_shuffle_epi8(PPU_VR_LD(A), _m), _mm_shuffle_epi8(PPU_VR_LD(B), _m)), _m)); }
++#  define PPU_VSUBUWM(D, A, B) { __m128i _m = _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12); \\
++     PPU_VR_ST(D, _mm_shuffle_epi8(_mm_sub_epi32(_mm_shuffle_epi8(PPU_VR_LD(A), _m), _mm_shuffle_epi8(PPU_VR_LD(B), _m)), _m)); }
++#  define PPU_VSPLTISB(D, V) { PPU_VR_ST(D, _mm_set1_epi8((char)(V))); }
++#  define PPU_VSPLTISH(D, V) { PPU_VR_ST(D, _mm_set1_epi16((short)__builtin_bswap16((uint16_t)(int16_t)(V)))); }
++#  define PPU_VSPLTISW(D, V) { PPU_VR_ST(D, _mm_set1_epi32((int)__builtin_bswap32((uint32_t)(int32_t)(V)))); }
 +#else
 +#  define PPU_VMRG_SCALAR(T, N, START, D, A, B) { T* d=(T*)&ctx->vr[D]; const T* a=(const T*)&ctx->vr[A]; \\
 +     const T* b=(const T*)&ctx->vr[B]; T t[N]; for (int i=0;i<(N)/2;i++) { t[2*i]=a[(START)+i]; t[2*i+1]=b[(START)+i]; } \\
@@ -803,6 +907,20 @@ index ab59cbee..d43a517a 100644
 +#  define PPU_VMRGLH(D, A, B) PPU_VMRG_SCALAR(uint16_t, 8, 4, D, A, B)
 +#  define PPU_VMRGHW(D, A, B) PPU_VMRG_SCALAR(uint32_t, 4, 0, D, A, B)
 +#  define PPU_VMRGLW(D, A, B) PPU_VMRG_SCALAR(uint32_t, 4, 2, D, A, B)
++#  define PPU_VARITH_SCALAR(T, CNT, W, OP, D, A, B) { const uint8_t* a=(const uint8_t*)&ctx->vr[A]; \\
++     const uint8_t* b=(const uint8_t*)&ctx->vr[B]; uint8_t d[16]; \\
++     for (int i=0;i<(CNT);i++) { T x=0,y=0; for(int k=0;k<(W);k++){ x=(T)((x<<8)|a[i*(W)+k]); y=(T)((y<<8)|b[i*(W)+k]); } \\
++     T r=(T)(x OP y); for(int k=0;k<(W);k++) d[i*(W)+k]=(uint8_t)(r>>(8*((W)-1-k))); } memcpy(&ctx->vr[D], d, 16); }
++#  define PPU_VADDUBM(D, A, B) PPU_VARITH_SCALAR(uint8_t,  16, 1, +, D, A, B)
++#  define PPU_VSUBUBM(D, A, B) PPU_VARITH_SCALAR(uint8_t,  16, 1, -, D, A, B)
++#  define PPU_VADDUHM(D, A, B) PPU_VARITH_SCALAR(uint16_t,  8, 2, +, D, A, B)
++#  define PPU_VSUBUHM(D, A, B) PPU_VARITH_SCALAR(uint16_t,  8, 2, -, D, A, B)
++#  define PPU_VADDUWM(D, A, B) PPU_VARITH_SCALAR(uint32_t,  4, 4, +, D, A, B)
++#  define PPU_VSUBUWM(D, A, B) PPU_VARITH_SCALAR(uint32_t,  4, 4, -, D, A, B)
++#  define PPU_VSPLTISB(D, V) { memset(&ctx->vr[D], (uint8_t)(V), 16); }
++#  define PPU_VSPLTISH(D, V) { uint8_t* p=(uint8_t*)&ctx->vr[D]; uint16_t hv=(uint16_t)((int16_t)(V)); \\
++     for(int i=0;i<8;i++){ p[i*2]=(uint8_t)(hv>>8); p[i*2+1]=(uint8_t)hv; } }
++#  define PPU_VSPLTISW(D, V) { uint32_t v[4]; for(int i=0;i<4;i++) v[i]=(uint32_t)(int32_t)(V); ppu_vstu4(&ctx->vr[D],v); }
 +#  define PPU_VXOR(D, A, B)  { uint64_t* d = (uint64_t*)&ctx->vr[D]; uint64_t* a = (uint64_t*)&ctx->vr[A]; \\
 +     uint64_t* b = (uint64_t*)&ctx->vr[B]; d[0] = a[0] ^ b[0]; d[1] = a[1] ^ b[1]; }
 +#  define PPU_VAND(D, A, B)  { uint64_t* d=(uint64_t*)&ctx->vr[D]; uint64_t* a=(uint64_t*)&ctx->vr[A]; \\
@@ -829,7 +947,7 @@ index ab59cbee..d43a517a 100644
  /* AltiVec register byte order: ctx->vr holds RAW big-endian guest bytes (lvx is
   * a plain 16-byte memcpy). Byte/word MOVE ops (vperm, vmrgh*, vsldoi, vspltw)
   * operate on those bytes directly and are endian-correct. But ops that
-@@ -393,18 +779,42 @@ static inline uint32_t ppu_vbswap32(uint32_t x) {
+@@ -393,18 +815,42 @@ static inline uint32_t ppu_vbswap32(uint32_t x) {
      return (x >> 24) | ((x >> 8) & 0xFF00u) | ((x << 8) & 0xFF0000u) | (x << 24);
  }
  static inline void ppu_vldf4(const void* v, float o[4]) {
@@ -872,7 +990,7 @@ index ab59cbee..d43a517a 100644
      uint8_t* p = (uint8_t*)v;
      for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
  }
-@@ -810,7 +1220,9 @@ _MAX_MID_TAIL = 0x6000
+@@ -810,7 +1256,9 @@ _MAX_MID_TAIL = 0x6000
  
  def _last_line_is_terminator(body_lines: list[str]) -> bool:
      """True if the function's last instruction is an unconditional terminator
@@ -883,7 +1001,7 @@ index ab59cbee..d43a517a 100644
      for line in reversed(body_lines):
          s = line.strip()
          if not s or s.endswith(":") or s.startswith("loc_") and s.endswith(": ;"):
-@@ -825,7 +1237,7 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
+@@ -825,7 +1273,7 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
          if t.startswith("if ("):
              return False
          return (t.startswith("return") or "goto " in t or
@@ -892,7 +1010,7 @@ index ab59cbee..d43a517a 100644
                  "{ func_" in t or t.startswith("{ g_trampoline_fn"))
      return False
  
-@@ -894,6 +1306,11 @@ class PPULifter:
+@@ -894,6 +1342,11 @@ class PPULifter:
              prefix += "_"
          self.prefix = prefix
          self.weak_emit = bool(weak_emit)
@@ -904,7 +1022,7 @@ index ab59cbee..d43a517a 100644
          # Cache for _range_insns: (instructions, len, ordered, addrs). Keyed by
          # the instruction-list identity so the FULL list (mid-function / serial
          # lift) is sorted+indexed once, not rescanned per call.
-@@ -1261,7 +1678,8 @@ class PPULifter:
+@@ -1261,7 +1714,8 @@ class PPULifter:
          "vupkhsb": ("up", "vmx_vupksb", 0), "vupklsb": ("up", "vmx_vupksb", 1),
          "vupkhsh": ("up", "vmx_vupksh", 0), "vupklsh": ("up", "vmx_vupksh", 1),
          **{m: "cmp" for m in ("vcmpequb vcmpequh vcmpequw vcmpgtub vcmpgtuh vcmpgtuw vcmpgtsb "
@@ -914,7 +1032,7 @@ index ab59cbee..d43a517a 100644
      }
  
      # Opcode-4 names by XO (from PowerISA / RPCS3 PPUOpcodes.h); the router keys
-@@ -1295,11 +1713,13 @@ class PPULifter:
+@@ -1295,11 +1749,13 @@ class PPULifter:
          if form == "bF":   return f"{fn}({D}, {B}, ctx->vscr);"
          if form == "u":    return f"{fn}({D}, {B}, {va});"
          if form == "uS":   return f"{fn}({D}, {B}, {va}, &ctx->vscr);"
@@ -931,7 +1049,7 @@ index ab59cbee..d43a517a 100644
          return None
  
      def _translate_xo_base(self, insn: Instruction, func: LiftedFunction) -> str:
-@@ -1764,14 +2184,14 @@ class PPULifter:
+@@ -1764,14 +2220,14 @@ class PPULifter:
              frd, ra_i, rb_i = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
              single = mn in ("lfsx", "lfsux")
              if mn.endswith("ux") and ra_i != "0":
@@ -948,7 +1066,7 @@ index ab59cbee..d43a517a 100644
              else:
                  return f"{{ uint64_t tmp = vm_read64({ea}); memcpy(&ctx->fpr[{frd}], &tmp, 8); }}"
  
-@@ -1780,14 +2200,14 @@ class PPULifter:
+@@ -1780,14 +2236,14 @@ class PPULifter:
              # stfdx also contains 's' -- match single explicitly [fork eb5451b3]
              single = mn in ("stfsx", "stfsux")
              if mn.endswith("ux") and ra_i != "0":
@@ -965,7 +1083,7 @@ index ab59cbee..d43a517a 100644
              else:
                  return f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); vm_write64({ea}, tmp); }}"
  
-@@ -1980,6 +2400,12 @@ class PPULifter:
+@@ -1980,6 +2436,12 @@ class PPULifter:
                              f"(void(*)(void*)){self.prefix}func_{tgt:08X}; return; }}")
                  if func.start_addr <= tgt < func.end_addr:
                      cond = self._branch_condition(mn, ops, insn.raw)
@@ -978,7 +1096,7 @@ index ab59cbee..d43a517a 100644
                      return f"if ({cond}) goto loc_{tgt:08X};"
                  elif self._outside_code(tgt):
                      # Conditional branch to non-code: data misread as code.
-@@ -2146,8 +2572,7 @@ class PPULifter:
+@@ -2146,8 +2608,7 @@ class PPULifter:
              disp, base = _disp_base(ops[1])
              if disp is not None:
                  if mn in ("lfs", "lfsu"):
@@ -988,7 +1106,7 @@ index ab59cbee..d43a517a 100644
                  else:
                      line = (f"{{ uint64_t tmp = vm_read64(ctx->gpr[{base}] + {disp}); "
                              f"memcpy(&ctx->fpr[{frd}], &tmp, 8); }}")
-@@ -2165,8 +2590,7 @@ class PPULifter:
+@@ -2165,8 +2626,7 @@ class PPULifter:
                  # store, corrupting the double (breaks fctidz+stfd+ld float->GPR
                  # idioms and any stored double). [ps3recomp fork JonathanDC64 eb5451b3]
                  if mn in ("stfs", "stfsu"):
@@ -998,7 +1116,7 @@ index ab59cbee..d43a517a 100644
                  else:
                      line = (f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); "
                              f"vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}")
-@@ -2273,15 +2697,15 @@ class PPULifter:
+@@ -2273,15 +2733,15 @@ class PPULifter:
              frd = _reg_idx(ops[0])
              frb = _reg_idx(ops[1])
              if mn_base.endswith("s"):
@@ -1018,7 +1136,7 @@ index ab59cbee..d43a517a 100644
  
          if mn_base in ("fre", "fres"):
              frd = _reg_idx(ops[0])
-@@ -2832,42 +3256,26 @@ class PPULifter:
+@@ -2832,42 +3292,26 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              vc = int(ops[3][1:])
@@ -1065,7 +1183,7 @@ index ab59cbee..d43a517a 100644
  
          # VMX merge (vmrgh{b,h,w} / vmrgl{b,h,w}) -- interleave the HIGH (elements
          # 0..n/2-1) or LOW (n/2..n-1) half of vA and vB: vD = {a[k],b[k],a[k+1],
-@@ -2879,15 +3287,7 @@ class PPULifter:
+@@ -2879,15 +3323,7 @@ class PPULifter:
          # Temps handle vD aliasing vA/vB (`vmrghw v0,v0,v13`).
          if mn in ("vmrghb","vmrghh","vmrghw","vmrglb","vmrglh","vmrglw"):
              vd = int(ops[0][1:]); va = int(ops[1][1:]); vb = int(ops[2][1:])
@@ -1082,7 +1200,7 @@ index ab59cbee..d43a517a 100644
  
          # ------- VMX floating-point arithmetic -------
          # CRITICAL operand order: our disassembler (ppu_disasm.py VA-form, line
-@@ -2944,11 +3344,7 @@ class PPULifter:
+@@ -2944,11 +3380,7 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              vc = int(ops[3][1:])
@@ -1095,7 +1213,7 @@ index ab59cbee..d43a517a 100644
  
          # VMX compare (vcmpequw, vcmpeqfp, vcmpgefp, vcmpgtfp)
          # Float compares and vcmpequw. The dot forms set CR6 (8 = all lanes
-@@ -2981,9 +3377,7 @@ class PPULifter:
+@@ -2981,9 +3413,7 @@ class PPULifter:
              va = int(ops[1][1:])
              vb = int(ops[2][1:])
              sh = int(ops[3])  # numeric shift count (disasm emits plain number)
@@ -1106,7 +1224,7 @@ index ab59cbee..d43a517a 100644
  
          # VMX integer multiply-accumulate
          if mn == "vmsumshm":
-@@ -3073,11 +3467,8 @@ class PPULifter:
+@@ -3073,43 +3503,20 @@ class PPULifter:
  
          if mn == "vand":
              # Bitwise, so element order does not matter -- no swap needed.
@@ -1118,8 +1236,23 @@ index ab59cbee..d43a517a 100644
 +            return f"PPU_VAND({vd}, {va}, {vb})"
  
          if mn in ("vaddubm", "vadduhm", "vadduwm", "vsububm", "vsubuhm", "vsubuwm"):
-             # ARITHMETIC, unlike the bitwise ops above, cares about byte order:
-@@ -3099,17 +3490,11 @@ class PPULifter:
+-            # ARITHMETIC, unlike the bitwise ops above, cares about byte order:
+-            # carries propagate the wrong way when a big-endian element is read
+-            # through a host pointer. Compose each element from its bytes, do the
+-            # sum, and write the result back big-endian. (vadduwm was returning
+-            # byte-reversed sums and corrupting neighbouring elements.)
+-            ty, cnt, op = vmx_int_binop[mn]
+-            w = {"uint8_t": 1, "uint16_t": 2, "uint32_t": 4}[ty]
+             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+-            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; "
+-                    f"const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; uint8_t d[16]; "
+-                    f"for(int i=0;i<{cnt};i++){{ {ty} x=0,y=0; "
+-                    f"for(int k=0;k<{w};k++){{ x=({ty})((x<<8)|a[i*{w}+k]); "
+-                    f"y=({ty})((y<<8)|b[i*{w}+k]); }} "
+-                    f"{ty} r=({ty})(x{op}y); "
+-                    f"for(int k=0;k<{w};k++) d[i*{w}+k]=(uint8_t)(r>>(8*({w}-1-k))); }} "
+-                    f"memcpy(&ctx->vr[{vd}], d, 16); }}")
++            return f"PPU_{mn.upper()}({vd}, {va}, {vb})"
  
          if mn == "vandc":
              vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
@@ -1139,7 +1272,24 @@ index ab59cbee..d43a517a 100644
  
          # Integer min/max
          for prefix in ("vmax", "vmin"):
-@@ -3951,7 +4336,8 @@ class PPULifter:
+@@ -3167,15 +3574,7 @@ class PPULifter:
+             simm = int(ops[1]) if not ops[1].startswith("v") else int(ops[1][1:])
+             # Sign extend 5-bit to appropriate type
+             if simm > 15: simm -= 32
+-            if mn == "vspltisb":
+-                return (f"{{ memset(&ctx->vr[{vd}], (uint8_t){simm}, 16); }}")
+-            elif mn == "vspltish":
+-                # store BE: swap bytes within each halfword lane
+-                return (f"{{ uint8_t* p=(uint8_t*)&ctx->vr[{vd}]; uint16_t hv=(uint16_t)((int16_t){simm}); "
+-                        f"for(int i=0;i<8;i++){{ p[i*2]=(uint8_t)(hv>>8); p[i*2+1]=(uint8_t)hv; }} }}")
+-            else:
+-                return (f"{{ uint32_t v[4]; for(int i=0;i<4;i++) v[i]=(uint32_t)(int32_t){simm}; "
+-                        f"ppu_vstu4(&ctx->vr[{vd}],v); }}")
++            return f"PPU_{mn.upper()}({vd}, {simm})"
+ 
+         # Merge (vmrghb/h/w, vmrglb/h/w) — interleave elements
+         if mn.startswith("vmrg"):
+@@ -3951,7 +4350,8 @@ class PPULifter:
          if label:
              lines.append(f"/* {label} */")
          weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
@@ -1149,7 +1299,7 @@ index ab59cbee..d43a517a 100644
          for bline in _fuse_cr(func.body_lines):
              lines.append(f"    {bline}" if not bline.endswith(":") else bline)
  
-@@ -4191,9 +4577,41 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
+@@ -4191,9 +4591,41 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
                          pass
          def _ends_block(x):     # a branch that does not return to the next insn
              return x.mnemonic.startswith('b') and x.mnemonic not in ('bl', 'bctrl', 'blrl')
@@ -1192,7 +1342,7 @@ index ab59cbee..d43a517a 100644
                  # back to the block's first insn: a branch target, or the insn
                  # right after another branch (fallthrough entry)
                  while k > 0 and seg[k].addr not in targets and not _ends_block(seg[k - 1]):
-@@ -4667,6 +5085,13 @@ def main() -> None:
+@@ -4667,6 +5099,13 @@ def main() -> None:
                          help="Emit lifted function definitions as weak symbols "
                               "so a port's idiomatic overrides (strong symbols "
                               "of the same name) shadow them at link time")
@@ -1206,7 +1356,7 @@ index ab59cbee..d43a517a 100644
      parser.add_argument("--hle-stubs", metavar="FILE", default=None,
                          help="EBOOT.imports.json ([{library,nid,stub}]). Each "
                               "import stub address is lifted as ps3_hle_call(nid) "
-@@ -5108,6 +5533,15 @@ def main() -> None:
+@@ -5108,6 +5547,15 @@ def main() -> None:
      print(f"Lifting {len(func_bounds)} functions...")
  
      lifter = PPULifter(prefix=args.symbol_prefix, weak_emit=args.weak)
