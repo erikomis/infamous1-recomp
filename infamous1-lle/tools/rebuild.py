@@ -87,6 +87,7 @@ TESTED_EBOOT_ELF_SHA256 = '5e22402aa3ffe695106abc1a9956fa3ea78e4977c32d80b37b6db
 # End of the PPU code: the last import stub (0x55EB24) plus its 0x20 stride.
 PPU_CODE_END = '0x55EB44'
 PPU_SPIN_WAIT = '0x00420B1C@r4'   # beq back to 0x420B00 in func_00420AD8; r4 = the job-chain counters func_0041DEC8 polled (step_ppu)
+PPU_CALL_BEFORE = '0x00288154=inf1_anim_scan_wait'   # restart path of func_00287B60's scan loop: anim_wait.c (step_ppu; tools/apply_ppu_hooks.py does it to an existing lift)
 FIRMWARE = ('liblv2', 'libsysmodule', 'libsre')
 # sha256 of the decrypted firmware modules (PS3 firmware 4.93) the port is
 # tested with. Hashes, not data: a different one only warns.
@@ -1181,6 +1182,16 @@ class Rebuild:
                 spin = ['--spin-wait', PPU_SPIN_WAIT] if '--spin-wait' in f.read() else []
         except OSError:
             spin = []
+        # The scan loop's hook (anim_wait.c). Without a lifter that knows
+        # --call-before the lift has no call, and anim_wait.c is just not used.
+        try:
+            with open(self.T('ppu_lifter.py')) as f:
+                if '--call-before' in f.read():
+                    spin += ['--call-before', PPU_CALL_BEFORE]
+                else:
+                    emit('WARN', 'ppu', "the toolkit's ppu_lifter.py has no --call-before; run tools/apply_ppu_hooks.py after the lift")
+        except OSError:
+            pass
         self.run('ppu', [self.py, self.T('ppu_lifter.py'), self.elf,
                          '--functions', 'out/EBOOT.functions.json', '--hle-stubs', 'out/EBOOT.imports.json',
                          '--code-end', PPU_CODE_END, '--max-chunk-lines', '150000',

@@ -163,8 +163,9 @@ tools/setup_toolkit.sh                        # toolkit em ./ps3recomp-fork
 
 O `setup_toolkit.sh` clona o fork do NoahBPeterson no `770660a` e aplica o
 `infamous1-lle/patches/ps3recomp-fork-770660a-with-upstream-prs.patch` (o patch
-do toolkit do port do inFAMOUS 2 mais a correção da janela de memória deste
-port).
+do toolkit do port do inFAMOUS 2, a correção da janela de memória deste port e
+o trabalho de desempenho dele: as regiões de SPU, os caminhos rápidos de
+PPU/VMX e RSX, o framebuffer fetch dos decalques e as partes do Android).
 
 Depois um comando faz o resto (decifrar, traduzir, compilar), a partir da sua
 cópia e da licença dela:

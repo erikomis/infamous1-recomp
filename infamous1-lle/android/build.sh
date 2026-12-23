@@ -14,6 +14,22 @@
 #   INFAMOUS1_PGO=gen | use, INFAMOUS1_PGO_PROFILE=<.profdata>
 #                      profile-guided optimisation (configure time; see
 #                      notes/android/README.md). Unset: a normal build.
+#   INFAMOUS1_PGO_SPLIT=ON   with INFAMOUS1_PGO=use: cold blocks out of line.
+#   INFAMOUS1_ARM64_MTUNE=cortex-a720, INFAMOUS1_LTO=thin [INFAMOUS1_LTO_PPU=ON],
+#   INFAMOUS1_SYMBOL_ORDER=<file>, INFAMOUS1_EXTRA_CFLAGS="..."
+#                      opt-in tuning (configure time; android/CMakeLists.txt).
+#                      Unset: the usual flags.
+#   INFAMOUS1_PPU_REG_LOCALS=ON [INFAMOUS1_PPU_REG_LOCALS_MODE=dirty|full|none]
+#   [INFAMOUS1_PPU_SLOW_PRESERVE=OFF] [INFAMOUS1_PPU_DSO_LOCAL=OFF]
+#                      compile the registers-as-locals copy of the lifted PPU
+#                      code (configure time; ../CMakeLists.txt). Unset: recompiled/.
+#   INFAMOUS1_PPU_DSO_LOCAL=ON, INFAMOUS1_PPU_SLOW_PRESERVE=ON,
+#   INFAMOUS1_PPU_COH_BIT_FIRST=ON, INFAMOUS1_PPU_ST_GATE_FOLD=ON
+#                      the guest-accessor switches of recompiled/ppu_recomp.h
+#                      (configure time; ../CMakeLists.txt), with or without
+#                      INFAMOUS1_PPU_REG_LOCALS. Unset: OFF (the first two: ON
+#                      with INFAMOUS1_PPU_REG_LOCALS, as before). Each one
+#                      recompiles every lifted chunk.
 #
 # It needs the Mac build's lift first (recompiled/, spu/, lle/, lle_spu/):
 # the lifted C is the same on every platform, only the compile is new.
@@ -78,9 +94,15 @@ if [ ! -f "$ABUILD/build.ninja" ] || [ "$1" = "--configure" ]; then
         -DPython3_EXECUTABLE="$PY" \
         -DPORT_SPU_APPROX_FLOAT=${INFAMOUS1_SPU_APPROX_FLOAT:-ON} \
         -DINFAMOUS1_PGO="${INFAMOUS1_PGO:-}" -DINFAMOUS1_PGO_PROFILE="${INFAMOUS1_PGO_PROFILE:-}" \
+        -DINFAMOUS1_EXTRA_CFLAGS="${INFAMOUS1_EXTRA_CFLAGS:-}" -DINFAMOUS1_ARM64_MTUNE="${INFAMOUS1_ARM64_MTUNE:-}" -DINFAMOUS1_LTO="${INFAMOUS1_LTO:-}" \
+        -DINFAMOUS1_PGO_SPLIT="${INFAMOUS1_PGO_SPLIT:-OFF}" -DINFAMOUS1_LTO_PPU="${INFAMOUS1_LTO_PPU:-OFF}" -DINFAMOUS1_SYMBOL_ORDER="${INFAMOUS1_SYMBOL_ORDER:-}" \
+        -DINFAMOUS1_PPU_REG_LOCALS="${INFAMOUS1_PPU_REG_LOCALS:-OFF}" -DINFAMOUS1_PPU_REG_LOCALS_MODE="${INFAMOUS1_PPU_REG_LOCALS_MODE:-dirty}" \
+        -DINFAMOUS1_PPU_SLOW_PRESERVE="${INFAMOUS1_PPU_SLOW_PRESERVE:-${INFAMOUS1_PPU_REG_LOCALS:-OFF}}" -DINFAMOUS1_PPU_DSO_LOCAL="${INFAMOUS1_PPU_DSO_LOCAL:-${INFAMOUS1_PPU_REG_LOCALS:-OFF}}" \
+        -DINFAMOUS1_PPU_COH_BIT_FIRST="${INFAMOUS1_PPU_COH_BIT_FIRST:-OFF}" -DINFAMOUS1_PPU_ST_GATE_FOLD="${INFAMOUS1_PPU_ST_GATE_FOLD:-OFF}" \
+        -DPORT_SPU_LS_NO_DIAG="${PORT_SPU_LS_NO_DIAG:-OFF}" -DPORT_SPU_QBYI_EXT="${PORT_SPU_QBYI_EXT:-OFF}" -DPORT_SPU_OMIT_FP="${PORT_SPU_OMIT_FP:-OFF}" \
         > "$ABUILD/configure.log" 2>&1 \
         || { tail -30 "$ABUILD/configure.log"; exit 1; }
-    grep -E "SDL2:|Vulkan:|Shaders:|Lifted|HLE NID|Firmware|SPU float|PGO:" "$ABUILD/configure.log"
+    grep -E "SDL2:|Vulkan:|Shaders:|Lifted|HLE NID|Firmware|SPU float|PGO:|CPU tuning:|LTO:|Symbol order:|PPU reg locals:|PPU accessors:|reg-locals" "$ABUILD/configure.log"
     [ "$1" = "--configure" ] && exit 0
 fi
 

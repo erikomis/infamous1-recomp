@@ -228,6 +228,7 @@ extern "C" __attribute__((weak)) volatile int ps3_tb_scale_pct;
 /* infamous1_android.cpp: ADPF threads and frame times, the Adreno turbo. */
 extern "C" void infamous1_android_register_thread(void);
 extern "C" void infamous1_android_main_ppu_thread(void);
+extern "C" void infamous1_android_rsx_thread(void);
 extern "C" void infamous1_android_frame_presented(void);
 #endif
 
@@ -262,6 +263,7 @@ static DWORD WINAPI frame_clock(LPVOID)
     infamous1_host_qos_self();
 #ifdef __ANDROID__
     infamous1_android_register_thread();
+    infamous1_android_rsx_thread();   /* its name, and INFAMOUS1_RSX_CPUS / _NICE */
 #endif
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "ps3recomp";

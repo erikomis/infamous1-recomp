@@ -33,3 +33,6 @@ __pycache__/
 # Stray captures and logs
 infamous1-lle/1
 *.log
+
+# Ghidra project and RE output (derived from game code)
+analysis/

@@ -124,6 +124,15 @@ of these numbers, so compare runs only from the same spot.
 | later runtime fixes, Bluetooth off | 7.6-8.3 |
 | the relocatable SPU modules (below) run lifted | 11-12 |
 | SPU float with host rounding (`PORT_SPU_APPROX_FLOAT`) | 12.2-13.6 |
+| PGO (two profiles), the PPU store fast path, the native visibility-cull job, the SPU channel wake fix | 12.3-12.4 |
+| decals read their own render target through input attachments (`PS3RECOMP_ENG_FBFETCH_PROJ`) | 14.5-16.8 |
+| SPU threads off the prime and 2.0 GHz cores, RSX off the 2.0 GHz cores | 19-21 |
+| the Android defaults of 2026-12-23 (below) | 21.4-21.8 |
+| and the scene update's scan loop napping (`INFAMOUS1_ANIM_WAIT`) | 23.2 |
+
+The last rows are 10 s windows 40-100 s into a run with Cole moving (the
+same route each time), worst window 20.2-22.4; the chip is at 105 °C in
+every run. CPU per frame fell from about 0.36 to 0.21 core-seconds.
 
 What each step was:
 
@@ -150,8 +159,6 @@ Tried, no gain on this tablet:
 - A fresh lift with the lean local-store and shuffle code: same fps.
 - Keeping SPU registers in locals across a function (`--reg-locals`): a
   tie with the lean lift (12.1-12.9 against 12.0-12.3 at the pier).
-- Napping in the main PPU thread's wait loop (`PPU_SPIN_NAP_US=50`): within
-  3% of 0, which is the noise between runs.
 - Demon's Souls' `lift_opt.py` (timboat/demons-souls-recomp) over the
   lifted PPU code: `__restrict` contexts, guaranteed tail calls, condition
   register in locals. It runs and draws correctly, at 12.2-12.7 against
@@ -159,16 +166,65 @@ Tried, no gain on this tablet:
   Its tail pass assumes no lifted firmware writes `g_trampoline_fn`, which
   is false here (`lle/`); `LIFT_OPT_TAIL_NODRAIN` has to be 0.
 
+- **PGO.** `INFAMOUS1_PGO=gen`, a training run, then `INFAMOUS1_PGO=use`;
+  a second profile taken with every switch below on. About +10% each.
+- **PPU store fast path.** `tools/ppu_lifter.py`'s header preamble and
+  `vm_inline_nogate_ok` (ppu_loader.cpp), with the CMake switches
+  `INFAMOUS1_PPU_DSO_LOCAL`, `_COH_BIT_FIRST`, `_ST_GATE_FOLD` and
+  `_SLOW_PRESERVE`: a guest store is 16 instructions and 2 global loads
+  instead of 22 and 6 (`tools/accessor_diff`).
+- **Native visibility cull.** Two leaf functions of job module
+  `jobmod_50f371dc382d` (0x4778, the box against the plane tree, and
+  0x7AE0, the box unpack) in host code: `spu_hle_cull.h`, put in by
+  `tools/apply_spu_regions.py` behind a sha1 of the module's bytes.
+  `INFAMOUS1_CULL_HLE=check` runs both on every call: 29.36 M calls in game,
+  0 differences (`tools/cull_hle`).
+- **SPU channel wake.** The condition variable behind the blocking SPU
+  channels could lose a wake (13-23 in 3000 in `test_spu_ch_wake`); it now
+  counts its waiters and samples a generation before testing
+  (`SPU_CH_GENWAIT`), 0 lost.
+- **Decal framebuffer fetch.** The decals' fragment programs read the
+  colour they draw over through projective texture coordinates. The engine
+  proves the pattern (the vertex program's `tc2 = (w*s, w)`, the divide in
+  the fragment program, the viewport constant, nearest filtering) and has
+  Vulkan read the pixel as an input attachment: 259 colour copies a frame
+  to 0, 176 render passes to 44, GPU time 27 to 7.4 ms. The image is the
+  same; a 30 s video went from 133 blinks to 2 (`flicker_scan.py`).
+- **Thread placement.** `INFAMOUS1_SPU_CPUS=noslow` (neither the prime nor
+  the 2.0 GHz cores) and `INFAMOUS1_RSX_CPUS=fast` (any but the 2.0 GHz
+  ones). With the RSX thread on "noslow" too, runs settled at 15-17 fps;
+  on the prime core alone, 20.8 fps but 5.45 cores.
+- **Less spinning.** `PPU_SPIN_NAP_US=50` in the main thread's job wait: the
+  same or more fps for less CPU (21.4 fps at 4.48 cores against 18.6 at
+  4.61). The scene update's scan loop (`func_00287B60`, which polls the
+  animation job manager about 6.5 ms a frame, found with Ghidra) naps too,
+  through a call the lifter puts before 0x00288154 (`--call-before`,
+  `anim_wait.c`): 23.2 fps. `PPU_SPIN_WFE=1` instead does nothing here: the
+  core wakes from `wfe` at once (0.1 us a pause).
+- **Clocks that follow the work.** Adreno turbo off (the GPU is busy 7-9 ms
+  of a frame; 0 fps lost), ADPF told each frame's CPU time instead of its
+  wall time (which counted every wait as work, so the session asked for the
+  highest clocks for ever), and 50 us of timer slack instead of 1: the
+  steadiest runs (21.1-23.2 fps), with the prime core settling at 1.5-2.3
+  GHz.
+
+Tried, no gain: Adreno async submit (16.2 fps), `PS3_SPU_GET_FENCE_LD=1`,
+`PS3_SPU_OVL_FAST=0` (a tie), and the Edge geometry job's triangle loop in
+host code (`spu_hle_edge.h`, `INFAMOUS1_EDGE_HLE`, off by default: 0
+differences in 458 k calls in game, but no fps gain at 1.5% of the samples).
+
 What limits it now:
 
 - **Heat.** The chip reaches about 105 °C within 30 s and the big core drops
-  from 3.2 GHz to 1.7-1.9 GHz. Anything that keeps a core spinning costs
-  the cores doing the work.
-- **The main PPU thread waits on the SPUs** about half its time, spinning in
-  the game's own loop (`func_00420AD8` around `func_0041DEC8`, back-edge
-  0x00420B1C). The lifter marks that back-edge (`--spin-wait`) so the wait
-  can give up the core: `PPU_SPIN_NAP_US=N` naps N us per pass after
-  `PPU_SPIN_US` (default 50) of spinning, `PPU_SPIN_WFE=1` waits in `wfe`.
+  from 3.2 GHz to 1.5-2.4 GHz. None of the changes above moved that
+  ceiling; they moved the clocks and the fps under it.
+- **The main PPU thread waits on the SPUs** about half its time, in the
+  game's own loop (`func_00420AD8` around `func_0041DEC8`, back-edge
+  0x00420B1C), on a chain of jobs (visibility cull, then
+  `jobmod_e8de8458194f`, then the Edge geometry job). The lifter marks that
+  back-edge (`--spin-wait`) so the wait can give up the core:
+  `PPU_SPIN_NAP_US=N` naps N us per pass after `PPU_SPIN_US` (default 50)
+  of spinning.
 - **SPU threads** run at 45-90% of a core. About a third of that is
   runtime, not game code: function lookups, the indirect-branch resolver,
   DMA copies, the overlay checks on each GET and the interpreter. The
@@ -189,14 +245,75 @@ What limits it now:
 - The GPU is not the limit: on Vulkan `PS3_RES_SCALE` unset is 1x, a native
   720p render.
 
+## Android defaults (2026-12-23)
+
+Set in `infamous1_android_setup` (infamous1_android.cpp) unless `env.txt`
+says otherwise: `PS3RECOMP_ENG_FBFETCH_TC=1`, `PS3RECOMP_ENG_FBFETCH_PROJ=1`,
+`VK_SUB_BATCH_MAX=0`, `VK_SUB_CMDS=64`, `VK_DRAW_BATCH_MAX=16384`,
+`INFAMOUS1_CULL_HLE=1`, `INFAMOUS1_SPU_CPUS=noslow`,
+`INFAMOUS1_RSX_CPUS=fast`, `PPU_SPIN_NAP_US=50`,
+`INFAMOUS1_ADRENO_TURBO=0`, `INFAMOUS1_ADPF_ACTUAL=cpu`,
+`INFAMOUS1_TIMERSLACK_NS=50000`, `INFAMOUS1_ANIM_WAIT=1`. The draw distance
+stays the user's (`PS3_DRAW_DISTANCE`, 0.9 in every run above).
+
+## Opt-in tuning knobs (2026-12-22)
+
+Off by default unless listed above; each is an A/B on the device.
+
+Build (configure time, `android/build.sh --configure` first):
+
+- `INFAMOUS1_PGO=gen`, play 5-10 min (city, fights, climbing), pull
+  `files/pgo/infamous1.profraw`, `llvm-profdata merge -o i1.profdata
+  infamous1.profraw` (the NDK's `llvm-profdata`), then `INFAMOUS1_PGO=use
+  INFAMOUS1_PGO_PROFILE=i1.profdata` and optionally `INFAMOUS1_PGO_SPLIT=ON`
+  (`-fsplit-machine-functions`). Two full rebuilds.
+- Hot-function order: `INFAMOUS1_SYMBOL_ORDER=android/hot_order_p62.txt`, a
+  relink only. The .text is 129 MB and 90% of the samples fall in 870 pages
+  spread over all of it. A new file from a new simpleperf run:
+  `simpleperf report -i perf.data --symdir <dir> --dsos <device path of
+  libmain.so> --sort vaddr_in_file --csv > v.csv; llvm-nm -n --defined-only
+  libmain.so > nm.txt; tools/hot_order.py v.csv nm.txt out.txt`.
+- `INFAMOUS1_LTO=thin` (`INFAMOUS1_LTO_PPU=ON` for the lifted PPU chunks too),
+  `INFAMOUS1_ARM64_MTUNE=cortex-a720`. Never `-mcpu=cortex-x4`: SVE2.
+- AutoFDO is not available: simpleperf's cpu-clock samples carry no branch
+  records (no ETM/BRBE on the retail tablet), which `llvm-profgen` and
+  `create_llvm_prof` need. Instrumented PGO is the path.
+- `INFAMOUS1_PPU_REG_LOCALS=ON` (`tools/ppu_reg_locals.py`, ported from the
+  inFAMOUS 2 / Resistance pass): the 19 lifted PPU chunks are compiled from a
+  post-processed copy in `build/reglocals/recompiled` (178 MB, written at
+  configure time, `recompiled/` untouched). Guest registers a function has
+  written stay in C locals until the next call, tail call, syscall or return
+  (`_MODE=dirty`, the default; `full` is the original pass, `none` only the
+  two defines), the out-of-line guest accessors become `preserve_most`
+  (`INFAMOUS1_PPU_SLOW_PRESERVE`) and their eight runtime globals hidden
+  (`INFAMOUS1_PPU_DSO_LOCAL`). This lifter already has restrict `ctx`, the
+  `ppu_mm` snapshot and the in-context trampoline, so the gain is small:
+  host bench of two chunks about 3-4% fewer instructions per function
+  (noise 1%), NDK text of five chunks -0.6..+4.1%, `func_0041DEC8` 238 -> 186
+  instructions. All 27,305 functions fuzzed against the originals, 0
+  mismatches (`tools/reglocals_fuzz/fuzz_all.sh build/reglocals/recompiled`).
+  A PGO profile taken without it does not match the rewritten functions.
+
+Run time (`env.txt`), from the p62xm profile (FIFO thread 19% of its time on
+the 2.0 GHz cores, SPU thread 0 audio only at 66% of a core, the prime core
+52% busy):
+
+- `INFAMOUS1_RSX_CPUS`, `INFAMOUS1_MAIN_CPUS`, `INFAMOUS1_SPU_CPUS`,
+  `INFAMOUS1_AUDIO_SPU` + `INFAMOUS1_AUDIO_SPU_CPUS`, `INFAMOUS1_*_NICE`,
+  `INFAMOUS1_ADPF_SPU=1`: infamous1_android.cpp, "Opt-in placement".
+- `PPU_SPIN_WFE=1` or `PPU_SPIN_NAP_US=50`: the main thread's job wait
+  (25% of the wall clock, on the prime core) stops spinning. The hook on the
+  back-edge (recompiled/ppu_recomp_008.cpp, 0x00420B1C) had been lost in the
+  2026-12-21 lift and was put back by hand; a re-lift must keep
+  `--spin-wait` (tools/rebuild.py PPU_SPIN_WAIT).
+
 ## Still to do
 
-1. Speed (see above): 30 fps needs about 2.4 times the current rate. Next:
-   profile-guided optimisation with `-march=armv8.2-a+lse+rcpc+dotprod`
-   (`INFAMOUS1_PGO=gen|use`, android/build.sh; +20% in the Heavenly Sword
-   port), entries for module 202's computed-jump targets
-   (`tools/relift_jobmod.py --extra`), thread placement
-   (`INFAMOUS1_REST_CPUS`) and a 720p swapchain for heat.
+1. Speed (see above): 30 fps needs about 1.3 times the current rate. Next:
+   the main thread's job wait (event-based instead of polled), the jobs on
+   its critical path, entries for module 202's computed-jump targets
+   (`tools/relift_jobmod.py --extra`), and a 30 fps cap with paced presents
+   once a scene holds 30, for heat.
 2. Rendering fixes on Vulkan (inFAMOUS had never been drawn on it): depth
    clamp, the lighting and SSAO passes that are Metal-only today, the HUD.
 3. Movies (FFmpeg for Android, as Resistance).

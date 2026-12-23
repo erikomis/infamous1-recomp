@@ -20,8 +20,22 @@ not the policy modules.
 --skip-at IMAGE=ADDR keeps every function that runs the instruction at ADDR on
 the lifted code: rebuild.py passes the instructions it lifts with
 --insn-guard, which the regions would not see.
+
+NATIVE: region functions that host code stands in for (spu_hle_cull.h, the
+visibility job's tree walk and box unpack; spu_hle_edge.h, the Edge geometry
+job's triangle loop). The region keeps its body under
+the name <region>_lifted and the region's own name becomes a call of the host
+function, which gets the region as its fallback; the host code is #included
+into the module's spu_regions.c, so it is built with the regions' flags and
+no CMakeLists changes. Every caller, the other regions and the hook alike,
+reaches the host code, which does nothing but call the region unless
+its knob (INFAMOUS1_CULL_HLE, INFAMOUS1_EDGE_HLE) is set. Guarded by the sha1 of the module's bytes: any
+other image keeps its regions as they are. A full run does this step last;
+--native-only does just this step on the spu_regions.c that are there (no
+toolkit needed). Idempotent. --no-native leaves it out.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,6 +45,69 @@ import subprocess
 import sys
 
 TASK_IMAGES = ("spu_0002_at_00691480", "spu_0003_at_006A4E80", "spu_0004_at_006C0B00")
+
+# Host code for whole region functions. "sha1": of the module's bytes, which the host code and the liveness
+# argument for the registers it leaves alone (tools/cull_hle/README.md, tools/edge_hle/README.md) were written from; "code": (lo, hi, sha1)
+# of the functions themselves, to say which part differs. A module whose bytes differ keeps its regions.
+NATIVE = {
+    "jobmod_50f371dc382d_e3d90": {
+        "sha1": "50f371dc382ded0c0abc2c9700c1a496f58a5ec0",
+        "code": ((0x4778, 0x4A8C, "54570c996d676fb4005f52d5621a51df27b383cc"),      # box against the plane tree
+                 (0x7AE0, 0x7C08, "b4a7c200b53e72e4a3cf8c81d2a5232db1a52fcb"),      # box unpack
+                 (0x4D9C, 0x4DD8, "2617b668b128b765314ede3ace91089e318a7099")),     # the record walk's jump table
+        "include": "../../spu_hle_cull.h",                                          # from spu/<module>/spu_regions.c
+        "funcs": {0x4778: "inf1_spu_hle_cull_4778", 0x7AE0: "inf1_spu_hle_cull_7ae0"},
+    },
+    "jobmod_2e6aac472eee_ec2c0": {
+        "sha1": "2e6aac472eee911ddd5a3551966623a9edaf6c26",
+        "code": ((0xF8B8, 0xFB08, "a9013a2070a3ca3175ed86971753c2e9a4e991f7"),      # the triangle loop
+                 (0xFDE0, 0xFED8, "143ca983fdd3696769a9590b2bf65b5ae09073d9")),     # its epilogue
+        "include": "../../spu_hle_edge.h",
+        "funcs": {0xF8B8: "inf1_spu_hle_edge_f8b8"},
+    },
+}
+NATIVE_BASE = 0x4000            # lift_jobmods.BASE
+
+
+def native(regc, name, raw):
+    """Put the host functions of NATIVE[name] in front of their regions. Returns how many are in place."""
+    spec = NATIVE.get(name)
+    if not spec or not regc.exists():
+        return 0
+    for lo, hi, sha in spec["code"]:
+        if hashlib.sha1(raw[lo - NATIVE_BASE:hi - NATIVE_BASE]).hexdigest() != sha:
+            print(f"{name}: code at 0x{lo:X} is not what the host code was written from; regions kept")
+            return 0
+    if hashlib.sha1(raw).hexdigest() != spec["sha1"]:
+        print(f"{name}: the module is not the one the host code was written from; regions kept")
+        return 0
+    src = regc.read_text()
+    args = "(spu_context* ctx, uint8_t* ls, uint32_t csr)"
+    heads = {addr: f"static uint32_t {name}_region_{addr:05X}{args}\n{{" for addr in spec["funcs"]}
+    done = [f"static uint32_t {name}_region_{addr:05X}_lifted{args}\n{{" in src for addr in spec["funcs"]]
+    if not all(done):
+        # all or nothing: a region that is not there (another lift, PS3_SPU_REGIONS skip lists) leaves the file alone
+        missing = [addr for addr, h in heads.items() if h not in src]
+        if missing:
+            print(f"{name}: regions " + ", ".join(f"0x{a:X}" for a in missing) + " not as expected; regions kept")
+            return 0
+    inc = f'#include "{spec["include"]}"\n'
+    n = 0
+    for addr, sym in sorted(spec["funcs"].items()):
+        fn = f"{name}_region_{addr:05X}"
+        if f"static uint32_t {fn}_lifted{args}\n{{" in src:
+            n += 1
+            continue
+        i = src.find(heads[addr])
+        wrap = (f"/* apply_spu_regions.py (NATIVE): host code for this function; the region below is its fallback */\n"
+                + ("" if inc in src else inc) +
+                f"static uint32_t {fn}_lifted{args};\n"
+                f"static uint32_t {fn}{args}\n{{\n    return {sym}(ctx, ls, csr, {fn}_lifted);\n}}\n"
+                f"static uint32_t {fn}_lifted{args}\n{{")
+        src = src[:i] + wrap + src[i + len(heads[addr]):]
+        n += 1
+    regc.write_text(src)
+    return n
 
 
 def hook(srcc, prefix, report):
@@ -75,17 +152,28 @@ def regions(toolkit, elf, name, outdir, extra, skip):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--toolkit", required=True, type=Path)
+    ap.add_argument("--toolkit", type=Path)
     ap.add_argument("--skip-at", action="append", default=[], metavar="IMAGE=ADDR")
     ap.add_argument("--extra", action="append", default=[], metavar="IMAGE=ADDR",
                     help="an entry the lift has besides its own (rebuild.py's JOBMOD_EXTRA)")
     ap.add_argument("--jobmods-only", action="store_true", help="leave the task images to the lifted code")
     ap.add_argument("--no-gap-seeds", action="store_true",
                     help="task images: seed the regions with the lift's own function starts, not relift_spu_returns.py's gap seeds")
+    ap.add_argument("--native-only", action="store_true",
+                    help="only put the host functions (NATIVE) into the spu_regions.c that are there")
+    ap.add_argument("--no-native", action="store_true", help="leave the host functions (NATIVE) out")
     a = ap.parse_args()
-    toolkit = a.toolkit.resolve()
     root = Path(__file__).resolve().parents[1]
     spu = root / "spu"
+    if a.native_only:
+        for name in sorted(NATIVE):
+            b = spu / "jobmods" / (name + ".bin")
+            n = native(spu / name / "spu_regions.c", name, b.read_bytes()) if b.exists() else 0
+            print(f"{name}: {n} host function(s)")
+        return
+    if not a.toolkit:
+        ap.error("--toolkit is required (except with --native-only)")
+    toolkit = a.toolkit.resolve()
 
     def per_image(specs):
         d = {}
@@ -128,6 +216,8 @@ def main():
             regions(toolkit, elf, name, outdir, ex, skip.get(name))
         finally:
             elf.unlink()
+        if name in NATIVE and not a.no_native:
+            print(f"{name}: {native(outdir / 'spu_regions.c', name, raw)} host function(s)")
 
 
 if __name__ == "__main__":

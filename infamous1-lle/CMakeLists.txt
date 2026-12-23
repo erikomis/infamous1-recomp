@@ -40,6 +40,67 @@ set(RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/recompiled" CACHE PATH
     "Directory holding the lifter's output: ppu_recomp.h and the lifted sources")
 get_filename_component(RECOMP_DIR "${RECOMP_DIR}" ABSOLUTE)
 
+# -DINFAMOUS1_PPU_REG_LOCALS=ON (default OFF: nothing below runs and the build is
+# what it was): compile a post-processed COPY of the lifted PPU code instead of
+# RECOMP_DIR itself. tools/ppu_reg_locals.py writes the copy at configure time
+# (20 s, 178 MB, skipped while up to date) into INFAMOUS1_PPU_REG_LOCALS_DIR;
+# recompiled/ is never touched. Every one of the 19 lifted chunks recompiles.
+#   INFAMOUS1_PPU_REG_LOCALS_MODE  dirty (default) | full | none -- the tool's --mode:
+#       guest registers a function has written live in C locals until the next
+#       call/return (dirty), all registers it touches (full, the inFAMOUS 2 /
+#       Resistance pass), or the sources unchanged (none: only the two defines).
+# Evidence and the fuzz that goes with it: tools/reglocals_fuzz/, notes/android/README.md.
+#
+# The guest-accessor switches of recompiled/ppu_recomp.h (the lifter writes the
+# header with all four blocks in it; each is inert without its macro). They do
+# not need INFAMOUS1_PPU_REG_LOCALS. Each one recompiles every lifted chunk.
+#   INFAMOUS1_PPU_SLOW_PRESERVE    -DPPU_SLOW_PRESERVE=1, the out-of-line guest
+#       accessors keep the caller's registers (preserve_most). Default: ON with
+#       INFAMOUS1_PPU_REG_LOCALS, else OFF.
+#   INFAMOUS1_PPU_DSO_LOCAL        -DPPU_DSO_LOCAL, the accessors' runtime globals
+#       are addressed directly, not through the GOT (they are linked into the
+#       same libmain.so / executable; they stop being exported from it). lld
+#       does NOT relax these GOT loads under -Bsymbolic here (clang separates
+#       the adrp from its ldr, which disables the relaxation), so without this
+#       every lifted function pays a GOT load per global it reads. Default: ON
+#       with INFAMOUS1_PPU_REG_LOCALS, else OFF.
+#   INFAMOUS1_PPU_COH_BIT_FIRST    -DPPU_COH_BIT_FIRST (default OFF): the inline
+#       store's SPU-reservation check reads the line's bitmap bit first and the
+#       armed flag only when it is set: one load per check instead of two.
+#   INFAMOUS1_PPU_ST_GATE_FOLD     -DPPU_ST_GATE_FOLD (default OFF): the inline
+#       store no longer loads g_barrier_sync_watch / g_null_sweep_hi; the
+#       runtime folds "SPU_ATOM_EA or PS3_NULL_SWEEP is set" into the flag the
+#       accessors already snapshot (vm_inline_nogate_ok, ppu_loader.cpp).
+# With an INFAMOUS1_PGO=use build the profile has to be collected again from a
+# build with the same switches: they change the lifted functions' control flow.
+option(INFAMOUS1_PPU_REG_LOCALS "Compile the registers-as-locals copy of the lifted PPU code" OFF)
+option(INFAMOUS1_PPU_SLOW_PRESERVE "preserve_most guest-access slow paths" ${INFAMOUS1_PPU_REG_LOCALS})
+option(INFAMOUS1_PPU_DSO_LOCAL "Hidden-visibility accessor globals" ${INFAMOUS1_PPU_REG_LOCALS})
+option(INFAMOUS1_PPU_COH_BIT_FIRST "Inline store: reservation bitmap bit before the armed flag" OFF)
+option(INFAMOUS1_PPU_ST_GATE_FOLD "Inline store: store gates folded into vm_inline_nogate_ok" OFF)
+message(STATUS "PPU accessors:   preserve ${INFAMOUS1_PPU_SLOW_PRESERVE}, dso-local ${INFAMOUS1_PPU_DSO_LOCAL}, coh-bit-first ${INFAMOUS1_PPU_COH_BIT_FIRST}, st-gate-fold ${INFAMOUS1_PPU_ST_GATE_FOLD}")
+if(INFAMOUS1_PPU_REG_LOCALS)
+    set(INFAMOUS1_PPU_REG_LOCALS_MODE "dirty" CACHE STRING "ppu_reg_locals.py --mode: dirty, full or none")
+    set(INFAMOUS1_PPU_REG_LOCALS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/reglocals" CACHE PATH
+        "Where the post-processed copy of RECOMP_DIR is written")
+    if(NOT Python3_EXECUTABLE)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    endif()
+    set(_rl_out "${INFAMOUS1_PPU_REG_LOCALS_DIR}/recompiled")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/ppu_reg_locals.py"
+                --dir "${RECOMP_DIR}" --out "${_rl_out}" --mode "${INFAMOUS1_PPU_REG_LOCALS_MODE}"
+                --mirror --if-stale --stats
+        RESULT_VARIABLE _rl_rc ERROR_VARIABLE _rl_log)
+    if(NOT _rl_rc EQUAL 0 OR NOT EXISTS "${_rl_out}/ppu_recomp.h")
+        message(FATAL_ERROR "tools/ppu_reg_locals.py failed (${_rl_rc}):\n${_rl_log}")
+    endif()
+    string(STRIP "${_rl_log}" _rl_log)
+    message(STATUS "PPU reg locals:  ${INFAMOUS1_PPU_REG_LOCALS_MODE}, from ${RECOMP_DIR} (preserve ${INFAMOUS1_PPU_SLOW_PRESERVE}, dso-local ${INFAMOUS1_PPU_DSO_LOCAL})")
+    message(STATUS "${_rl_log}")
+    set(RECOMP_DIR "${_rl_out}")
+endif()
+
 message(STATUS "ps3recomp SDK:   ${PS3RECOMP_DIR}")
 message(STATUS "Lifted output:   ${RECOMP_DIR}")
 
@@ -211,6 +272,7 @@ set(INFAMOUS1_PORT_SOURCES
     gpu_ssao.c
     edge_watch.c
     game_clock.c
+    anim_wait.c
     heartbeat.c
     karma_light.c
     draw_distance.c
@@ -233,7 +295,14 @@ if(ANDROID)
     set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME main)
     target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 log android)
     # Android 15+ devices may use 16 KB pages: every LOAD segment must be aligned to it.
-    target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections" "-Wl,-Bsymbolic-functions")
+    # -Bsymbolic (not only -functions): nothing interposes this library's data.
+    # It was meant to let lld turn each GOT load (adrp + ldr) into an address
+    # computation (adrp + add), but lld only does that when every such pair in
+    # the link is two adjacent instructions, and clang -O3 schedules them apart:
+    # the linked libmain.so still loads vm_base & co. through the GOT (seen in
+    # func_00287B60). INFAMOUS1_PPU_DSO_LOCAL is what removes those loads from
+    # the lifted code.
+    target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections" "-Wl,-Bsymbolic")
     # The NDK puts -g on every compile; on the lifted chunks that multiplies the
     # compiler's memory and the object size for symbols nobody reads.
     set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-g0")
@@ -264,6 +333,40 @@ if(SPU_SOURCES)
     if(PORT_SPU_APPROX_FLOAT AND SPU_LIFTED)
         set_property(SOURCE ${SPU_LIFTED} APPEND PROPERTY COMPILE_DEFINITIONS SPU_APPROX_FLOAT)
         message(STATUS "SPU float:       approximate (host rounding)")
+    endif()
+    # Three compile knobs from the inFAMOUS 2 session (spu_park/02, 03; Heavenly
+    # Sword and Resistance 2 before it). All OFF by default; none changes what
+    # the SPU code computes. No relift: they only change how spu_context.h and
+    # spu_helpers.h expand in the already lifted sources.
+    # PORT_SPU_LS_NO_DIAG: the lifted SPU code (and the runtime's own LS accessors)
+    # without the LS debug gate -- a test and a branch to a cold call at every
+    # local-store access of the non-region lifted functions
+    # (runtime/spu/spu_context.h, SPU_LS_NO_DIAG). SPU_LS_WATCH, SPU_LS_LOWREAD,
+    # SPU_SMC_WATCH and SPU_WWS_PROBES do nothing in such a build (it says so
+    # at start-up when one is set). Meant for the Android image.
+    option(PORT_SPU_LS_NO_DIAG "Lifted SPU code without the LS debug gate (SPU_LS_WATCH & co. compiled out)" OFF)
+    if(PORT_SPU_LS_NO_DIAG)
+        set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_LS_NO_DIAG)
+        target_compile_definitions(ps3recomp_runtime PRIVATE SPU_LS_NO_DIAG)
+        message(STATUS "SPU LS access:   no debug gate (SPU_LS_NO_DIAG)")
+    endif()
+    # PORT_SPU_QBYI_EXT: word-aligned spu_rotqbyi/spu_shlqbyi as one EXT, and
+    # "rotqbyi rt, ra, 0" (the register move) as nothing (spu_helpers.h,
+    # SPU_QBYI_EXT; bit-identical, runtime/spu/tests/test_spu_qbyi_ext.c).
+    # ARM64 NEON only; elsewhere the define does nothing.
+    option(PORT_SPU_QBYI_EXT "Lifted SPU code: word-aligned quadword byte shifts/rotates as EXT" OFF)
+    if(PORT_SPU_QBYI_EXT)
+        set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_QBYI_EXT)
+        message(STATUS "SPU qbyi:        EXT for word-aligned counts (SPU_QBYI_EXT)")
+    endif()
+    # PORT_SPU_OMIT_FP: the lifted SPU sources without a frame pointer (x29 is
+    # one more register in functions that keep many SPU registers live; a
+    # frame-pointer profile, simpleperf --call-graph fp, then loses their
+    # callers). Not MSVC.
+    option(PORT_SPU_OMIT_FP "Lifted SPU code: -fomit-frame-pointer" OFF)
+    if(PORT_SPU_OMIT_FP AND (NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+        set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fomit-frame-pointer")
+        message(STATUS "SPU frames:      no frame pointer")
     endif()
 endif()
 
@@ -433,6 +536,26 @@ if(MSVC)
 else()
     set_source_files_properties(${RECOMP_SOURCES} ${LLE_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off")
+    # android/CMakeLists.txt, INFAMOUS1_LTO=thin: the lifted PPU chunks are
+    # ordinary objects unless INFAMOUS1_LTO_PPU is on (the last -f[no-]lto wins).
+    if(INFAMOUS1_LTO AND NOT INFAMOUS1_LTO_PPU)
+        set_property(SOURCE ${RECOMP_SOURCES} ${LLE_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fno-lto")
+    endif()
+    # The guest-accessor switches (see INFAMOUS1_PPU_REG_LOCALS above): the
+    # macros mean something to ppu_recomp.h only, so they go on the lifted game
+    # chunks alone.
+    if(INFAMOUS1_PPU_SLOW_PRESERVE)
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS "PPU_SLOW_PRESERVE=1")
+    endif()
+    if(INFAMOUS1_PPU_DSO_LOCAL)
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS "PPU_DSO_LOCAL")
+    endif()
+    if(INFAMOUS1_PPU_COH_BIT_FIRST)
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS "PPU_COH_BIT_FIRST")
+    endif()
+    if(INFAMOUS1_PPU_ST_GATE_FOLD)
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS "PPU_ST_GATE_FOLD")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

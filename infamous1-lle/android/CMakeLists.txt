@@ -88,6 +88,65 @@ if(INFAMOUS1_ARM64_MARCH)
     message(STATUS "CPU target:      -march=${INFAMOUS1_ARM64_MARCH}")
 endif()
 
+# Opt-in tuning (all empty/OFF by default: the flags above are unchanged).
+#   -DINFAMOUS1_ARM64_MTUNE=cortex-a720   scheduling/fusion/unrolling for one
+#       core; the instruction set stays what -march says, so it runs on every
+#       core. Do NOT use -mcpu=cortex-x4/-a720: it turns on SVE2, which this
+#       SoC's kernel does not expose (SIGILL).
+#   -DINFAMOUS1_LTO=thin   ThinLTO for the toolkit, the port and the lifted SPU
+#       code (the runtime's channel/DMA/lookup helpers inline into the lifted
+#       code that calls them). The lifted PPU chunks stay out of it unless
+#       -DINFAMOUS1_LTO_PPU=ON (link time and memory: 147 MB of C++).
+#   -DINFAMOUS1_SYMBOL_ORDER=<file>   lld --symbol-ordering-file: the hot
+#       functions of a simpleperf run laid out together (the .text is 129 MB
+#       and the hot 90% is spread over all of it). A relink only. The file:
+#       notes/android/README.md, "Opt-in tuning knobs".
+#   -DINFAMOUS1_PPU_REG_LOCALS=ON   compile a registers-as-locals copy of the
+#       lifted PPU code (tools/ppu_reg_locals.py; the option and its three
+#       sub-options are in ../CMakeLists.txt, so the Mac build has them too).
+#   -DPORT_SPU_LS_NO_DIAG=ON -DPORT_SPU_QBYI_EXT=ON -DPORT_SPU_OMIT_FP=ON
+#       the lifted SPU code without the LS debug gate, with word-aligned
+#       quadword byte shifts as one EXT, and without a frame pointer (from the
+#       inFAMOUS 2 session; the options are in ../CMakeLists.txt, so the Mac
+#       build has them too). No relift; the SPU sources and, for the first,
+#       the toolkit recompile. With NO_DIAG the SPU_LS_WATCH family of
+#       diagnostics is compiled out; with OMIT_FP simpleperf needs
+#       --call-graph dwarf for the SPU code.
+set(INFAMOUS1_ARM64_MTUNE "" CACHE STRING "-mtune for the port and toolkit (empty: generic)")
+if(INFAMOUS1_ARM64_MTUNE)
+    string(APPEND CMAKE_C_FLAGS   " -mtune=${INFAMOUS1_ARM64_MTUNE}")
+    string(APPEND CMAKE_CXX_FLAGS " -mtune=${INFAMOUS1_ARM64_MTUNE}")
+    message(STATUS "CPU tuning:      -mtune=${INFAMOUS1_ARM64_MTUNE}")
+endif()
+#   -DINFAMOUS1_EXTRA_CFLAGS="..."   anything else, for the port and toolkit
+#       (e.g. "-fomit-frame-pointer -fno-plt"; without frame pointers
+#       simpleperf needs --call-graph dwarf).
+set(INFAMOUS1_EXTRA_CFLAGS "" CACHE STRING "Extra C/C++ flags for the port and toolkit")
+if(INFAMOUS1_EXTRA_CFLAGS)
+    string(APPEND CMAKE_C_FLAGS   " ${INFAMOUS1_EXTRA_CFLAGS}")
+    string(APPEND CMAKE_CXX_FLAGS " ${INFAMOUS1_EXTRA_CFLAGS}")
+    message(STATUS "CPU tuning:      extra flags ${INFAMOUS1_EXTRA_CFLAGS}")
+endif()
+set(INFAMOUS1_LTO "" CACHE STRING "Link-time optimisation: empty or thin")
+option(INFAMOUS1_LTO_PPU "With INFAMOUS1_LTO: the lifted PPU chunks too" OFF)
+if(INFAMOUS1_LTO STREQUAL "thin")
+    string(APPEND CMAKE_C_FLAGS   " -flto=thin")
+    string(APPEND CMAKE_CXX_FLAGS " -flto=thin")
+    # The cache keeps a relink from recompiling every module again.
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS " -flto=thin -Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache -Wl,--lto-O2")
+    message(STATUS "LTO:             thin (lifted PPU chunks: ${INFAMOUS1_LTO_PPU})")
+elseif(NOT INFAMOUS1_LTO STREQUAL "")
+    message(FATAL_ERROR "INFAMOUS1_LTO must be empty or thin")
+endif()
+set(INFAMOUS1_SYMBOL_ORDER "" CACHE FILEPATH "lld --symbol-ordering-file for libmain.so")
+if(INFAMOUS1_SYMBOL_ORDER)
+    if(NOT EXISTS "${INFAMOUS1_SYMBOL_ORDER}")
+        message(FATAL_ERROR "INFAMOUS1_SYMBOL_ORDER=${INFAMOUS1_SYMBOL_ORDER} does not exist")
+    endif()
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--symbol-ordering-file=${INFAMOUS1_SYMBOL_ORDER} -Wl,--no-warn-symbol-ordering")
+    message(STATUS "Symbol order:    ${INFAMOUS1_SYMBOL_ORDER}")
+endif()
+
 # Profile-guided optimisation, in two builds (see ../notes/android/README.md):
 #   -DINFAMOUS1_PGO=gen   instrumented; the app writes <files>/pgo/infamous1.profraw
 #                         every INFAMOUS1_PGO_DUMP_SEC (infamous1_android.cpp)
@@ -105,6 +164,12 @@ elseif(INFAMOUS1_PGO STREQUAL "use")
         message(FATAL_ERROR "INFAMOUS1_PGO=use needs INFAMOUS1_PGO_PROFILE=<file.profdata>")
     endif()
     set(_pgo_use "-fprofile-use=${INFAMOUS1_PGO_PROFILE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing")
+    # -DINFAMOUS1_PGO_SPLIT=ON: the blocks the profile never saw leave their
+    # (often huge, lifted) functions for a cold section. Off by default.
+    option(INFAMOUS1_PGO_SPLIT "With INFAMOUS1_PGO=use: -fsplit-machine-functions" OFF)
+    if(INFAMOUS1_PGO_SPLIT)
+        string(APPEND _pgo_use " -fsplit-machine-functions")
+    endif()
     string(APPEND CMAKE_C_FLAGS   " ${_pgo_use}")
     string(APPEND CMAKE_CXX_FLAGS " ${_pgo_use}")
     message(STATUS "PGO:             using ${INFAMOUS1_PGO_PROFILE}")

@@ -161,7 +161,9 @@ tools/setup_toolkit.sh                        # toolkit in ./ps3recomp-fork
 
 `setup_toolkit.sh` clones NoahBPeterson's fork at `770660a` and applies
 `infamous1-lle/patches/ps3recomp-fork-770660a-with-upstream-prs.patch` (the
-inFAMOUS 2 port's toolkit patch plus this port's memory-window fix).
+inFAMOUS 2 port's toolkit patch, this port's memory-window fix and its
+performance work: the SPU regions, the PPU/VMX and RSX fast paths, the decal
+framebuffer fetch and the Android pieces).
 
 Then one command does the rest (decrypt, translate, compile), from your copy
 and its licence:
