@@ -966,6 +966,56 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    changes the sampled hash missed. */
     set_default("PS3RECOMP_ENG_LAZY_REFS", "1");
     set_default("PS3RECOMP_ENG_TEX_WGEN", "1");
+    /*  - FIFO direct register stores & constant-packet fast path (e2c02a9:
+     *    36M words verified, 0 mismatches, -48% dispatch cycles/draw). */
+    set_default("GCM_FAST_WALK", "1");
+    set_default("GCM_DIRECT_STORE", "1");
+    set_default("RSX_DSP_CONST_PACKET", "1");
+    /*  - Seven exact RSX-thread engine savers (ed04d7a: 312 runs, 0
+     *    mismatches) + cross-frame draw state memo (01b4abc: 1260/1260
+     *    identical) + consecutive same-draw reuse. */
+    set_default("PS3RECOMP_ENG_FP_FAST", "1");
+    set_default("PS3RECOMP_ENG_GEOM_MEMO", "1");
+    set_default("PS3RECOMP_ENG_VTEX_FAST", "1");
+    set_default("PS3RECOMP_ENG_TEX_NOCOPY", "1");
+    set_default("PS3RECOMP_ENG_BIND_LEAN", "1");
+    set_default("PS3RECOMP_ENG_LAYOUT_MEMO", "1");
+    set_default("PS3RECOMP_ENG_SURF_MRU", "1");
+    set_default("PS3RECOMP_ENG_STATE_MEMO", "1");
+    set_default("PS3RECOMP_ENG_SAME_DRAW", "1");
+    /*  - Vulkan backend per-draw memos (864cd45: 36/36 configs, -12..15%
+     *    ns/draw), vertex-buffer base offset, framebuffer cache, image pool,
+     *    and GPU-driven VS/FS constant windows + multi-draw indirect
+     *    (0aa261f: 24.6M draws verified, 8000 random FPs byte-exact). */
+    set_default("VK_DC_GEN", "1");
+    set_default("VK_DRAW_MEMO", "1");
+    set_default("VK_DS_MERGE", "1");
+    set_default("VK_VB_BASE", "1");
+    set_default("VK_VB_BASE_ALIGN", "960");
+    set_default("VK_FB_LAST", "1");
+    set_default("VK_IMG_POOL", "1");
+    set_default("VK_AB_FRAME", "1");
+    set_default("VK_VS_WINDOW", "1");
+    set_default("VK_FS_WINDOW", "1");
+    set_default("VK_MDI", "1");
+    /*  - SPU native Edge kernels (skinning + vertex-attribute codecs:
+     *    1.5-5.1x/call, 320k fuzz 0 mismatches) and spurt v2 / DMA / OVL
+     *    runtime fast paths (2112/0 tests, -25% GET+PUT). */
+    set_default("INFAMOUS1_EDGE_NATIVE", "all");
+    set_default("INFAMOUS1_NATIVE_EDGE", "1");
+    set_default("PS3_SPURT", "39");
+    set_default("PS3_SPU_DMA_FAST", "1");
+    set_default("PS3_SPU_OVL_LEAN", "1");
+    set_default("SPU_FLOAT_RZ", "1");
+    /*  - PPU main-thread fast paths (8658eb5: ICALL_FAST + 32 KB front cache,
+     *    PRX_MEMO, PROF_LAZY, GCM_PUMP_PEEK; ~1.0-1.4 ms/frame) + event-based
+     *    futex wait on SPU completion counters. */
+    set_default("PS3_PPU_LEAN", "1");
+    set_default("PPU_WAIT_FUTEX", "1");
+    /*  - 30 Hz surface frame-rate hint (lets the panel leave 120 Hz for
+     *    thermal/power headroom) + 30 fps real-frame cap. */
+    set_default("PS3_SURFACE_FPS", "30");
+    set_default("PS3_FPS_CAP", "30");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
