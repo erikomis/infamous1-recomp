@@ -964,6 +964,10 @@ void infamous1_android_setup(int* argc, char*** argv)
     /*  - Drift-free 30 fps frame pacer to prevent menus/light areas from
      *    pre-heating the SoC above 30 fps (PS3_FPS_CAP=0 in env.txt = off). */
     set_default("PS3_FPS_CAP", "30");
+    /*  - Keep SPU threads in FPCR round-toward-zero + flush-to-zero for the
+     *    whole SPU run: spu_regions skips serializing msr fpcr writes on every
+     *    region entry/exit (~25-40 ns saved per call, bit-exact). */
+    set_default("SPU_FLOAT_RZ", "1");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
