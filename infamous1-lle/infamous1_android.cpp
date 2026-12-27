@@ -908,8 +908,13 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    instead of copies (259 copies/frame -> 0, GPU 27 -> 7 ms); */
     set_default("PS3RECOMP_ENG_FBFETCH_TC", "1");
     set_default("PS3RECOMP_ENG_FBFETCH_PROJ", "1");
-    /*  - larger, fewer submits; */
-    set_default("VK_SUB_BATCH_MAX", "0");
+    /*  - submits without a fence wait every 2048 draws, and a packed uniform
+     *    ring (a draw owns only the constant bytes it writes) so a frame no
+     *    longer fills it: GPU fence waits 8.5-9.8 -> 2.4-3.2 ms a frame,
+     *    +2-6% fps at the same clocks (u831/u832 vs o831/o832), clean video
+     *    (c85v); */
+    set_default("VK_SUB_BATCH_MAX", "2048");
+    set_default("VK_UB_PACK", "1");
     set_default("VK_SUB_CMDS", "64");
     set_default("VK_DRAW_BATCH_MAX", "16384");
     /*  - the visibility job's two hot leaves in host code (bit-exact,
@@ -952,52 +957,15 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    Walking route, interleaved pairs: 20.3 / 20.5 fps against 18.1 /
      *    19.8 (i771/i772 vs b771/b772). VK_IB_FIRSTINDEX=0 in env.txt = off. */
     set_default("VK_IB_FIRSTINDEX", "1");
-    /*  - Edge geometry native host kernels (26 merged skinning pieces, 1.4-2.1x
-     *    faster, 0 mismatches over 300k skinning + 500k triangle calls). */
-    set_default("INFAMOUS1_EDGE_NATIVE", "all");
-    /*  - RSX CPU reductions from inFAMOUS 2: lazy vertex refs on index-cache
-     *    hits (exact), 8x sparse vertex/index cache hashing, and texture
-     *    write-generation tracking (exact). */
+    /*  - RSX thread, from the inFAMOUS 2 port, both exact: an index-cache hit
+     *    writes one vertex reference instead of all of them, and a draw
+     *    decodes only the texture units whose registers changed (0.28 of 16
+     *    a draw). In game: 14.7M draws verified with 0 mismatches, 12M lazy
+     *    hits with 0 late writes (v85); RSX CPU per draw about -2% (r851).
+     *    PS3RECOMP_ENG_VC_SPARSE stays off: its verify mode caught index
+     *    changes the sampled hash missed. */
     set_default("PS3RECOMP_ENG_LAZY_REFS", "1");
-    set_default("PS3RECOMP_ENG_VC_SPARSE", "1");
     set_default("PS3RECOMP_ENG_TEX_WGEN", "1");
-    /*  - Drift-free 30 fps frame pacer to prevent menus/light areas from
-     *    pre-heating the SoC above 30 fps (PS3_FPS_CAP=0 in env.txt = off). */
-    set_default("PS3_FPS_CAP", "30");
-    /*  - Keep SPU threads in FPCR round-toward-zero + flush-to-zero for the
-     *    whole SPU run: spu_regions skips serializing msr fpcr writes on every
-     *    region entry/exit (~25-40 ns saved per call, bit-exact). */
-    set_default("SPU_FLOAT_RZ", "1");
-    /*  - SPU runtime fast paths (verified bit-exact by test_spu_rt_fast: 314/314):
-     *    PS3_SPU_DMA_FAST skips ~30 diagnostic checks per plain GET/PUT in
-     *    mfc_do_transfer (#3 hottest fn, 6.4% of SPU samples);
-     *    PS3_SPU_OVL_LEAN uses a per-context 256-bit LS page bitmap + resident
-     *    mask in spu_overlay_note_get (#2 hottest fn, 3.5% of SPU samples). */
-    set_default("PS3_SPU_DMA_FAST", "1");
-    set_default("PS3_SPU_OVL_LEAN", "1");
-    /*  - Event-based PPU wait (verified by test_ppu_line_wait: 20/20): sleeps
-     *    on a futex until an SPU PUT/atomic modifies the polled completion
-     *    counters instead of waking every 50 us (cuts poll latency & heat). */
-    set_default("PPU_WAIT_FUTEX", "1");
-    /*  - Fast RSX FIFO header walker (verified identical by test_gcm_fast_walk
-     *    over 5.86M headers / 89.8M data words). */
-    set_default("GCM_FAST_WALK", "1");
-    /*  - Vulkan draw-path savers: keep vertex buffer bound via vertexOffset /
-     *    firstVertex (like VK_IB_FIRSTINDEX), cache last framebuffer key
-     *    lookup, and pool destroyed Vulkan images/memory. */
-    set_default("VK_VB_BASE", "1");
-    set_default("VK_VB_BASE_ALIGN", "960");
-    set_default("VK_FB_LAST", "1");
-    set_default("VK_IMG_POOL", "1");
-    set_default("VK_AB_FRAME", "1");
-    /*  - RSX draw-engine CPU savers:
-     *    PS3RECOMP_ENG_SAME_DRAW=1 reuses derived state/pipeline/texture
-     *    blocks across consecutive draws when st_dirty is clean (verified
-     *    identical over 156k draws, 0 mismatches);
-     *    PS3RECOMP_ENG_VC_FRAME=1 hashes each vertex/index cache range at
-     *    most once per frame across shadow/depth/scene passes. */
-    set_default("PS3RECOMP_ENG_SAME_DRAW", "1");
-    set_default("PS3RECOMP_ENG_VC_FRAME", "1");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
