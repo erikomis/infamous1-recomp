@@ -16,6 +16,7 @@ mkdir -p "$stage/spu/$name"
 if [ -n "$EDGE_WHOLE" ]; then cp "$L/spu/$name/spu_regions.c" "$stage/spu/$name/spu_regions.c"
 else $PY "$here/reduce.py" "$L/spu/$name/spu_regions.c" "$stage/spu/$name/spu_regions.c" F400 F8B8 FB08; fi
 cp "${EDGE_SRC:-$L/spu_hle_edge.h}" "$stage/spu_hle_edge.h"
+cp "$L/spu_hle_edge_skin.h" "$stage/spu_hle_edge_skin.h"     # the tree's file may include it (tools/edge_skin)
 $PY - "$L" "$stage" "$name" <<'PY'
 import sys, importlib.util
 from pathlib import Path

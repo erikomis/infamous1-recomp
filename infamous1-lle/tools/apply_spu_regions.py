@@ -23,16 +23,24 @@ the lifted code: rebuild.py passes the instructions it lifts with
 
 NATIVE: region functions that host code stands in for (spu_hle_cull.h, the
 visibility job's tree walk and box unpack; spu_hle_edge.h, the Edge geometry
-job's triangle loop). The region keeps its body under
+job's triangle loop; spu_hle_edge_skin.h, the same job's skinning, whose host
+functions the toolkit makes: MERGE below). The region keeps its body under
 the name <region>_lifted and the region's own name becomes a call of the host
 function, which gets the region as its fallback; the host code is #included
 into the module's spu_regions.c, so it is built with the regions' flags and
 no CMakeLists changes. Every caller, the other regions and the hook alike,
 reaches the host code, which does nothing but call the region unless
-its knob (INFAMOUS1_CULL_HLE, INFAMOUS1_EDGE_HLE) is set. Guarded by the sha1 of the module's bytes: any
+its knob (INFAMOUS1_CULL_HLE, INFAMOUS1_EDGE_HLE, INFAMOUS1_EDGE_NATIVE) is set. Guarded by the sha1 of the module's bytes: any
 other image keeps its regions as they are. A full run does this step last;
 --native-only does just this step on the spu_regions.c that are there (no
 toolkit needed). Idempotent. --no-native leaves it out.
+
+MERGE: threaded code (pieces that jump to each other through a register) that the toolkit also compiles as one
+function a root, spu_regions.py --merge: <module>_region_<root>_merged, next to the regions, which come out as
+without it. Only a NATIVE wrapper calls a merged function. A toolkit without --merge: the regions alone, and the
+NATIVE part that needs the merged functions is left out with a note.
+
+--only NAME (a substring of a job module's name): just that module, e.g. after a change to NATIVE or MERGE.
 """
 import argparse
 import hashlib
@@ -64,9 +72,34 @@ NATIVE = {
                  (0xFDE0, 0xFED8, "143ca983fdd3696769a9590b2bf65b5ae09073d9")),     # its epilogue
         "include": "../../spu_hle_edge.h",
         "funcs": {0xF8B8: "inf1_spu_hle_edge_f8b8"},
+        # a second header for the same module: the skinning, by the toolkit's merged functions (MERGE)
+        "more": ({
+            "code": ((0xDC40, 0xF400, "e7b3e4604e4a5ed90d7029282d639b742263bfd2"),                                # entries, threaded pieces, epilogue
+                     (0x10FC0, 0x11080, "9e344d0d998ec2768df35b0fcd1fedcc0fb069fb")),                              # the pieces' jump tables
+            "include": "../../spu_hle_edge_skin.h",
+            "funcs": {0xDC40: "inf1_spu_edge_skin_dc40", 0xDC60: "inf1_spu_edge_skin_dc60", 0xDC78: "inf1_spu_edge_skin_dc78"},
+            "needs": "_region_{addr:05X}_merged(spu_context* ctx, uint8_t* ls, uint32_t csr)\n{{",   # per function
+        },),
     },
 }
 NATIVE_BASE = 0x4000            # lift_jobmods.BASE
+
+# Threaded code for spu_regions.py --merge: module -> ((roots, members), ...), LS addresses. The roots are the
+# functions a caller enters; the members are the pieces their `bi`s go to. A root gets the pieces its own jump
+# table names and no others (tools/edge_skin: line coverage of the fuzz, every member of every root is entered
+# and every other piece never is): a piece that is missing only sends its jump out through the context to the
+# regions, as before, so the lists decide speed and size, never the result. tools/edge_skin/README.md.
+MERGE = {
+    "jobmod_2e6aac472eee_ec2c0": (
+        ((0xDC40,),             # positions
+         (0xDFB0, 0xE018, 0xE088, 0xE090, 0xE098, 0xE120, 0xE1C0, 0xE1C4, 0xE1C8,
+          0xF0B0, 0xF160, 0xF174, 0xF18C, 0xF1A4, 0xF1D8, 0xF290, 0xF3A0)),
+        ((0xDC60,),             # + normals
+         (0xDFB0, 0xE018, 0xE090, 0xE098, 0xE120, 0xE1C4, 0xE1C8, 0xE230, 0xE438, 0xE598, 0xE790)),
+        ((0xDC78,),             # + tangents
+         (0xDFB0, 0xE018, 0xE098, 0xE120, 0xE1C8, 0xE818, 0xEAE8, 0xED08, 0xEF1C, 0xEFC8)),
+    ),
+}
 
 
 def native(regc, name, raw):
@@ -74,15 +107,29 @@ def native(regc, name, raw):
     spec = NATIVE.get(name)
     if not spec or not regc.exists():
         return 0
+    if hashlib.sha1(raw).hexdigest() != spec["sha1"]:
+        print(f"{name}: the module is not the one the host code was written from; regions kept")
+        return 0
+    n = 0
+    for part in (spec,) + tuple(spec.get("more", ())):
+        n += native_part(regc, name, raw, part)
+    return n
+
+
+def native_part(regc, name, raw, spec):
+    """One header's host functions (a NATIVE entry, or one of its "more"). All of them or none."""
     for lo, hi, sha in spec["code"]:
         if hashlib.sha1(raw[lo - NATIVE_BASE:hi - NATIVE_BASE]).hexdigest() != sha:
             print(f"{name}: code at 0x{lo:X} is not what the host code was written from; regions kept")
             return 0
-    if hashlib.sha1(raw).hexdigest() != spec["sha1"]:
-        print(f"{name}: the module is not the one the host code was written from; regions kept")
-        return 0
     src = regc.read_text()
     args = "(spu_context* ctx, uint8_t* ls, uint32_t csr)"
+    if "needs" in spec:
+        gone = [addr for addr in spec["funcs"] if spec["needs"].format(addr=addr) not in src]
+        if gone:
+            print(f"{name}: {spec['include']} left out, the file has no merged function for " +
+                  ", ".join(f"0x{a:X}" for a in gone) + " (spu_regions.py --merge)")
+            return 0
     heads = {addr: f"static uint32_t {name}_region_{addr:05X}{args}\n{{" for addr in spec["funcs"]}
     done = [f"static uint32_t {name}_region_{addr:05X}_lifted{args}\n{{" in src for addr in spec["funcs"]]
     if not all(done):
@@ -123,8 +170,9 @@ def hook(srcc, prefix, report):
         i = src.find(head)
         if i < 0:
             continue                      # a region with no lifted function of its own: reached from regions only
-        if src.startswith(call, i + len(head)):
-            n += 1
+        j = i + len(head)
+        if src.startswith(call, j) or src.startswith("    SPU_LSDBG_LOCALS\n" + call, j):
+            n += 1                        # there already (the lifter may have put its debug locals first)
             continue
         proto = f"int {fn}(spu_context* ctx);\n"
         src = src[:i] + proto + head + call + src[i + len(head):]
@@ -141,6 +189,9 @@ def regions(toolkit, elf, name, outdir, extra, skip):
         cmd += ["--extra-funcs", ",".join("%x" % x for x in sorted(extra))]
     if skip:
         cmd += ["--skip-at", ",".join("%x" % x for x in sorted(skip))]
+    if name in MERGE and "--merge" in (toolkit / "tools/spu_regions.py").read_text():
+        for roots, members in MERGE[name]:
+            cmd += ["--merge", "+".join("%x" % x for x in roots) + ":" + ",".join("%x" % x for x in members)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
@@ -162,6 +213,7 @@ def main():
     ap.add_argument("--native-only", action="store_true",
                     help="only put the host functions (NATIVE) into the spu_regions.c that are there")
     ap.add_argument("--no-native", action="store_true", help="leave the host functions (NATIVE) out")
+    ap.add_argument("--only", metavar="NAME", help="only the job modules whose name has NAME in it (no task images)")
     a = ap.parse_args()
     root = Path(__file__).resolve().parents[1]
     spu = root / "spu"
@@ -188,7 +240,7 @@ def main():
     import lift_jobmods as lj                       # noqa: E402
     from relift_spu_returns import gap_seeds        # noqa: E402
 
-    for name in [] if a.jobmods_only else TASK_IMAGES:
+    for name in [] if a.jobmods_only or a.only else TASK_IMAGES:
         elf = spu / "images" / (name + ".elf")
         if (spu / name / "spu_recomp.c").exists():
             if a.no_gap_seeds:
@@ -204,7 +256,7 @@ def main():
     for b in sorted(jobmods.glob("jobmod_*.bin")) if jobmods.is_dir() else []:
         name = b.stem
         outdir = spu / name
-        if not (outdir / "spu_recomp.c").exists():
+        if not (outdir / "spu_recomp.c").exists() or (a.only and a.only not in name):
             continue
         raw = b.read_bytes()
         base = lj.BASE

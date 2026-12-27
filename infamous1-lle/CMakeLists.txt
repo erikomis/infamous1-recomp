@@ -71,6 +71,11 @@ get_filename_component(RECOMP_DIR "${RECOMP_DIR}" ABSOLUTE)
 #       store no longer loads g_barrier_sync_watch / g_null_sweep_hi; the
 #       runtime folds "SPU_ATOM_EA or PS3_NULL_SWEEP is set" into the flag the
 #       accessors already snapshot (vm_inline_nogate_ok, ppu_loader.cpp).
+#   INFAMOUS1_PPU_MG               -DPPU_MG (default OFF): the snapshot accessors
+#       test one byte per 64 KB guest block (the guard table of
+#       runtime/ppu/ppu_mg.cpp) instead of the range and poll-word compares,
+#       and the inline store tests the reservation bitmap a byte at a time.
+#       A block the table leaves out runs the accessor as it is without this.
 # With an INFAMOUS1_PGO=use build the profile has to be collected again from a
 # build with the same switches: they change the lifted functions' control flow.
 option(INFAMOUS1_PPU_REG_LOCALS "Compile the registers-as-locals copy of the lifted PPU code" OFF)
@@ -78,7 +83,8 @@ option(INFAMOUS1_PPU_SLOW_PRESERVE "preserve_most guest-access slow paths" ${INF
 option(INFAMOUS1_PPU_DSO_LOCAL "Hidden-visibility accessor globals" ${INFAMOUS1_PPU_REG_LOCALS})
 option(INFAMOUS1_PPU_COH_BIT_FIRST "Inline store: reservation bitmap bit before the armed flag" OFF)
 option(INFAMOUS1_PPU_ST_GATE_FOLD "Inline store: store gates folded into vm_inline_nogate_ok" OFF)
-message(STATUS "PPU accessors:   preserve ${INFAMOUS1_PPU_SLOW_PRESERVE}, dso-local ${INFAMOUS1_PPU_DSO_LOCAL}, coh-bit-first ${INFAMOUS1_PPU_COH_BIT_FIRST}, st-gate-fold ${INFAMOUS1_PPU_ST_GATE_FOLD}")
+option(INFAMOUS1_PPU_MG "Inline guest access: per-64KB guard table (ppu_mg.cpp)" OFF)
+message(STATUS "PPU accessors:   preserve ${INFAMOUS1_PPU_SLOW_PRESERVE}, dso-local ${INFAMOUS1_PPU_DSO_LOCAL}, coh-bit-first ${INFAMOUS1_PPU_COH_BIT_FIRST}, st-gate-fold ${INFAMOUS1_PPU_ST_GATE_FOLD}, mg ${INFAMOUS1_PPU_MG}")
 if(INFAMOUS1_PPU_REG_LOCALS)
     set(INFAMOUS1_PPU_REG_LOCALS_MODE "dirty" CACHE STRING "ppu_reg_locals.py --mode: dirty, full or none")
     set(INFAMOUS1_PPU_REG_LOCALS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/reglocals" CACHE PATH
@@ -178,6 +184,14 @@ set(PS3RECOMP_SCAFFOLD
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp"
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_sysprx.cpp"
 )
+# The guard table of -DPPU_MG lifted chunks (INFAMOUS1_PPU_MG). Standalone and
+# inert when no chunk is built with the define, so it is linked whenever the
+# toolkit has it; a toolkit without it cannot link a PPU_MG build.
+if(EXISTS "${PS3RECOMP_DIR}/runtime/ppu/ppu_mg.cpp")
+    list(APPEND PS3RECOMP_SCAFFOLD "${PS3RECOMP_DIR}/runtime/ppu/ppu_mg.cpp")
+elseif(INFAMOUS1_PPU_MG)
+    message(FATAL_ERROR "INFAMOUS1_PPU_MG needs ${PS3RECOMP_DIR}/runtime/ppu/ppu_mg.cpp")
+endif()
 
 # ---------------------------------------------------------------------------
 # Lifted SPU images (optional)
@@ -555,6 +569,9 @@ else()
     endif()
     if(INFAMOUS1_PPU_ST_GATE_FOLD)
         set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS "PPU_ST_GATE_FOLD")
+    endif()
+    if(INFAMOUS1_PPU_MG)
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS "PPU_MG")
     endif()
 endif()
 

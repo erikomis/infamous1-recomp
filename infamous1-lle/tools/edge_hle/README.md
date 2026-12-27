@@ -62,7 +62,9 @@ name that calls the host function with the lifted body as its fallback, and
 `#include`s `../../spu_hle_edge.h`. Guarded by the sha1 of the job module and
 of the loop and epilogue bytes; idempotent; no CMakeLists changes.
 `python3 tools/apply_spu_regions.py --native-only` must print
-`jobmod_2e6aac472eee_ec2c0: 1 host function(s)`.
+`jobmod_2e6aac472eee_ec2c0: 4 host function(s)`: this one and the three
+skinning entries of `tools/edge_skin` (1 when the toolkit's `spu_regions.py`
+has no `--merge`).
 
 ## Knob
 
@@ -74,6 +76,9 @@ of the loop and epilogue bytes; idempotent; no CMakeLists changes.
 | `1`, `on` | host code |
 | `check` | both on every call, the region's result kept. Registers, pc and local store compared; differences counted, the first ones printed (`INFAMOUS1_EDGE_HLE_ABORT=1`: abort at the first) |
 | `stats` | host code, counters printed now and then and at exit |
+
+With `INFAMOUS1_EDGE_HLE` unset, `INFAMOUS1_EDGE_NATIVE` (`tools/edge_skin`:
+`1`, `cull`, `check`, `stats`) switches this loop too.
 
 One line at the first call says the mode, e.g.
 `[edge hle] jobmod_2e6aac472eee 0xF8B8: on`. **No such line: the wrapper is

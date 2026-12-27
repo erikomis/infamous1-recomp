@@ -940,6 +940,18 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    (func_00287B60, found with Ghidra) naps instead of spinning:
      *    z72m 23.2 fps, worst window 22.4, against 21.4 / 20.2 (d72m). */
     set_default("INFAMOUS1_ANIM_WAIT", "1");
+    /*  - FIFO present (wait for the display) instead of MAILBOX, which
+     *    Qualcomm's Adreno guide says costs battery and heat. Walking on the
+     *    circle route, 2+2 interleaved runs: 22.2 fps and the tablet's skin
+     *    +0.65 C per run, against 21.7 fps and +0.9 C (v76c / n76c). The
+     *    picture is the same. PS3_VSYNC=0 in env.txt brings MAILBOX back. */
+    set_default("PS3_VSYNC", "1");
+    /*  - index buffers bound once per command buffer, each draw naming its
+     *    range with firstIndex (VK_IB_FIRSTINDEX): with the resident index
+     *    lists every draw used to rebind the pool. Same index words read.
+     *    Walking route, interleaved pairs: 20.3 / 20.5 fps against 18.1 /
+     *    19.8 (i771/i772 vs b771/b772). VK_IB_FIRSTINDEX=0 in env.txt = off. */
+    set_default("VK_IB_FIRSTINDEX", "1");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");

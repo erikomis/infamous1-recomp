@@ -8,6 +8,7 @@
 #   android/build.sh --configure   configure only
 #   BUILD_TARGET=ps3recomp_runtime ...   build just that target
 #   BUILD_JOBS=n                   parallel compiles (default 4)
+#   GUARD_DISK_GB=n                stop the build when free disk drops under n GB (default 3)
 #   INFAMOUS1_SPU_APPROX_FLOAT=OFF the SPU's own float rounding (configure
 #                      time; default ON here: host rounding, about +8% in the
 #                      world on the TB390FU, last-bit differences only)
@@ -98,7 +99,7 @@ if [ ! -f "$ABUILD/build.ninja" ] || [ "$1" = "--configure" ]; then
         -DINFAMOUS1_PGO_SPLIT="${INFAMOUS1_PGO_SPLIT:-OFF}" -DINFAMOUS1_LTO_PPU="${INFAMOUS1_LTO_PPU:-OFF}" -DINFAMOUS1_SYMBOL_ORDER="${INFAMOUS1_SYMBOL_ORDER:-}" \
         -DINFAMOUS1_PPU_REG_LOCALS="${INFAMOUS1_PPU_REG_LOCALS:-OFF}" -DINFAMOUS1_PPU_REG_LOCALS_MODE="${INFAMOUS1_PPU_REG_LOCALS_MODE:-dirty}" \
         -DINFAMOUS1_PPU_SLOW_PRESERVE="${INFAMOUS1_PPU_SLOW_PRESERVE:-${INFAMOUS1_PPU_REG_LOCALS:-OFF}}" -DINFAMOUS1_PPU_DSO_LOCAL="${INFAMOUS1_PPU_DSO_LOCAL:-${INFAMOUS1_PPU_REG_LOCALS:-OFF}}" \
-        -DINFAMOUS1_PPU_COH_BIT_FIRST="${INFAMOUS1_PPU_COH_BIT_FIRST:-OFF}" -DINFAMOUS1_PPU_ST_GATE_FOLD="${INFAMOUS1_PPU_ST_GATE_FOLD:-OFF}" \
+        -DINFAMOUS1_PPU_COH_BIT_FIRST="${INFAMOUS1_PPU_COH_BIT_FIRST:-OFF}" -DINFAMOUS1_PPU_ST_GATE_FOLD="${INFAMOUS1_PPU_ST_GATE_FOLD:-OFF}" -DINFAMOUS1_PPU_MG="${INFAMOUS1_PPU_MG:-OFF}" \
         -DPORT_SPU_LS_NO_DIAG="${PORT_SPU_LS_NO_DIAG:-OFF}" -DPORT_SPU_QBYI_EXT="${PORT_SPU_QBYI_EXT:-OFF}" -DPORT_SPU_OMIT_FP="${PORT_SPU_OMIT_FP:-OFF}" \
         > "$ABUILD/configure.log" 2>&1 \
         || { tail -30 "$ABUILD/configure.log"; exit 1; }
@@ -120,7 +121,7 @@ while kill -0 $pid 2>/dev/null; do
         kill $pid; wait $pid; exit 99
     fi
     d=$(df -g "$R" | awk 'NR==2{print $4}')
-    if [ "$d" -lt 3 ]; then
+    if [ "$d" -lt ${GUARD_DISK_GB:-3} ]; then
         print -u2 "android build: GUARD: ${d} GB free on disk, stopping this build"
         kill $pid; wait $pid; exit 99
     fi

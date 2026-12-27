@@ -84,6 +84,9 @@
  *                     forms), last_turn_only (calls with nothing for the
  *                     host code to do), not_consts / not_shift (calls left
  *                     to the region whole)
+ *   INFAMOUS1_EDGE_NATIVE (spu_hle_edge_skin.h) turns this on too when
+ *                     INFAMOUS1_EDGE_HLE is not set: 1, on, all, a list with
+ *                     "cull" or a number with bit 0 = on; check; stats
  *   INFAMOUS1_EDGE_HLE_FULL=<n>   check: every n-th call compares all 256 KB
  *                     of local store instead of the output window (default
  *                     64; 1 = always; 0 = never)
@@ -161,6 +164,17 @@ static __attribute__((cold, noinline)) int edge_mode_init(void)
         if (!strcmp(e, "1") || !strcmp(e, "on")) m = EDGE_ON;
         else if (!strcmp(e, "check") || !strcmp(e, "2")) m = EDGE_CHECK;
         else if (!strcmp(e, "stats") || !strcmp(e, "3")) m = EDGE_STATS;
+    } else {
+        /* INFAMOUS1_EDGE_NATIVE (spu_hle_edge_skin.h): the switch for every host kernel of this job. It reads here
+         * only when INFAMOUS1_EDGE_HLE is not set: 1/on/all, "cull" in a list, or a number with bit 0. */
+        const char* n = getenv("INFAMOUS1_EDGE_NATIVE");
+        if (n && *n) {
+            if (!strcmp(n, "check")) m = EDGE_CHECK;
+            else if (!strcmp(n, "stats")) m = EDGE_STATS;
+            else if (!strcmp(n, "on") || !strcmp(n, "all")) m = EDGE_ON;
+            else if (n[0] >= '0' && n[0] <= '9') m = (strtol(n, NULL, 0) & 1) ? EDGE_ON : EDGE_OFF;
+            else if (strstr(n, "cull")) m = EDGE_ON;
+        }
     }
     const char* f = getenv("INFAMOUS1_EDGE_HLE_FULL");
     if (f && *f) { const long v = strtol(f, NULL, 0); s_edge_full_every = v > 0 ? (uint32_t)v : 0; }
