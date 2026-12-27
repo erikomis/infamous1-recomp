@@ -101,6 +101,7 @@ if [ ! -f "$ABUILD/build.ninja" ] || [ "$1" = "--configure" ]; then
         -DINFAMOUS1_PPU_SLOW_PRESERVE="${INFAMOUS1_PPU_SLOW_PRESERVE:-${INFAMOUS1_PPU_REG_LOCALS:-OFF}}" -DINFAMOUS1_PPU_DSO_LOCAL="${INFAMOUS1_PPU_DSO_LOCAL:-${INFAMOUS1_PPU_REG_LOCALS:-OFF}}" \
         -DINFAMOUS1_PPU_COH_BIT_FIRST="${INFAMOUS1_PPU_COH_BIT_FIRST:-OFF}" -DINFAMOUS1_PPU_ST_GATE_FOLD="${INFAMOUS1_PPU_ST_GATE_FOLD:-OFF}" -DINFAMOUS1_PPU_MG="${INFAMOUS1_PPU_MG:-OFF}" \
         -DPORT_SPU_LS_NO_DIAG="${PORT_SPU_LS_NO_DIAG:-OFF}" -DPORT_SPU_QBYI_EXT="${PORT_SPU_QBYI_EXT:-OFF}" -DPORT_SPU_OMIT_FP="${PORT_SPU_OMIT_FP:-OFF}" \
+        -DPORT_SPU_CH_INLINE="${PORT_SPU_CH_INLINE:-OFF}" \
         > "$ABUILD/configure.log" 2>&1 \
         || { tail -30 "$ABUILD/configure.log"; exit 1; }
     grep -E "SDL2:|Vulkan:|Shaders:|Lifted|HLE NID|Firmware|SPU float|PGO:|CPU tuning:|LTO:|Symbol order:|PPU reg locals:|PPU accessors:|reg-locals" "$ABUILD/configure.log"
