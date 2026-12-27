@@ -7321,7 +7321,7 @@ index 00000000..f8ee047f
 +    puts("PS3_GAMEDATA_ROOT moves the save root and the listing follows it");
 +}
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 73b7e71e..888306c2 100644
+index 73b7e71e..2398fcff 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -9,13 +9,19 @@
@@ -8391,7 +8391,7 @@ index 73b7e71e..888306c2 100644
      g_gcm_ref_pub_count++;
  }
  
-@@ -1464,22 +2182,331 @@ void cellGcm_ref_on_poll(void)
+@@ -1464,22 +2182,419 @@ void cellGcm_ref_on_poll(void)
      if (now.QuadPart - s_last_pub >= min_gap) {
          gcm_ref_publish_one();
          s_last_pub = now.QuadPart;
@@ -8614,6 +8614,8 @@ index 73b7e71e..888306c2 100644
 + * only with GCM_FAST_WALK=1): headers the loop took and headers the walker
 + * took itself, per A/B half. */
 +static unsigned long long s_fwk_fast, s_fwk_words, s_fwk_runs, s_fwk_slow[2];
++static int gcm_direct_store_knob(void);                /* GCM_DIRECT_STORE, below */
++static unsigned long long s_dst_direct, s_dst_called, s_dst_checked, s_dst_bad;
 +static void gcm_fast_walk_stat(void)
 +{
 +    static int secs = -1; static unsigned long long t_last;
@@ -8629,6 +8631,78 @@ index 73b7e71e..888306c2 100644
 +            s_fwk_fast, s_fwk_words, s_fwk_runs ? (double)s_fwk_fast / (double)s_fwk_runs : 0.0,
 +            s_fwk_slow[1], on_all ? 100.0 * (double)s_fwk_fast / (double)on_all : 0.0, s_fwk_slow[0]);
 +    s_fwk_fast = s_fwk_words = s_fwk_runs = 0; s_fwk_slow[0] = s_fwk_slow[1] = 0;
++    if (gcm_direct_store_knob()) {
++        fprintf(stderr, "[gcmdirect] mode %d: %llu words stored by the loop, %llu passed to the dispatcher (bursts included); "
++                        "verify: %llu checked, %llu mismatches\n",
++                gcm_direct_store_knob(), s_dst_direct, s_dst_called, s_dst_checked, s_dst_bad);
++        s_dst_direct = s_dst_called = 0;
++    }
++}
++/* GCM_DIRECT_STORE=1 (default 0; needs GCM_FAST_WALK=1, and is in force in
++ * the same "on" half of PS3RECOMP_AB_PERIOD): the header loop stores the
++ * words of plain-store methods into the draw engine's register file itself
++ * (rsx_dispatch_try_direct, rsx_dispatch.h) and calls the dispatcher without
++ * the engine's forwarding function for the rest -- per word, what
++ * rsx_draw_engine_method does with a method below 0x2000 while the engine is
++ * ready: rsx_dispatch_method(its register file, method & 0x1FFC, word).
++ * A run takes the old calls until rsx_dsp_direct_api's target() names a live
++ * register file (see there: the first run arms the capture, and the engine
++ * not being ready, RSX_DSP_DIRECT=0 or RSX_EMPTY_DRAW_LOG keep it NULL).
++ * GCM_DIRECT_STORE=2 verifies instead: every word the loop would have stored
++ * is sent the old way and what that call left (seen, the register, st_dirty,
++ * the unit's tex_wgen) is compared with what the store would have left; the
++ * "[gcmdirect]" line counts words checked and mismatches.
++ * tests/test_gcm_direct_store.c: old walker + old dispatcher against these,
++ * the sink calls and the whole register file after every pass. */
++__attribute__((weak)) const rsx_dsp_direct_api* rsx_dsp_direct_api_p = NULL;
++static int gcm_direct_store_knob(void)
++{
++    static int on = -1;
++    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("GCM_DIRECT_STORE"); on = (e && (*e == '1' || *e == '2')) ? *e - '0' : 0; }
++    return on;
++}
++static __attribute__((noinline)) void gcm_direct_verify_word(rsx_dispatch* dr, const rsx_dsp_direct_api* api, u32 m, u32 arg)
++{
++    const u32 idx = m >> 2;
++    if (!api->direct_tab[idx]) { rsx_draw_engine_method(m, arg); return; }
++    const u32 changed = dr->regs[idx] != arg;
++    const u32 want_seen = dr->seen[idx] + 1u;
++    const u32 want_dirty = dr->st_dirty | (changed ? (u32)api->dirty_x[idx] ^ RSX_DSP_DIRTY_STATE : 0u);
++    const int unit = (idx >= 0x610u && idx < 0x620u) ? (int)(idx - 0x610u)
++                   : (idx >= 0x680u && idx < 0x700u) ? (int)((idx - 0x680u) >> 3) : -1;
++    const u32 want_wgen = unit >= 0 ? dr->tex_wgen[unit] + changed : 0u;
++    rsx_draw_engine_method(m, arg);
++    s_dst_checked++;
++    if (dr->seen[idx] != want_seen || dr->regs[idx] != arg || dr->st_dirty != want_dirty ||
++        (unit >= 0 && dr->tex_wgen[unit] != want_wgen)) {
++        if (s_dst_bad++ < 16)
++            fprintf(stderr, "[gcmdirect] MISMATCH method 0x%04X arg 0x%08X: seen %u/%u reg %08X st_dirty %X/%X\n",
++                    m, arg, dr->seen[idx], want_seen, dr->regs[idx], dr->st_dirty, want_dirty);
++    }
++}
++/* One header's data words, as the loop's three old branches feed them.
++ * Returns how many of them it stored itself. */
++static inline u32 gcm_direct_feed(rsx_dispatch* const dr, const rsx_dsp_direct_api* const api,
++                                   const u8* const dtab, const u8* const dirty,
++                                   const u32 method, const u8* const d, const u32 count,
++                                   const u32 ni, const int burst, const int verify)
++{
++    if (!ni && count > 1u && burst) {
++        /* rsx_draw_engine_methods_be: a run past 0x1FFC is folded word by word there */
++        if (!verify && method + (count - 1u) * 4u <= 0x1FFCu) api->methods_be(dr, method, d, count);
++        else rsx_draw_engine_methods_be(method, d, count);
++        return 0u;
++    }
++    const u32 step = ni ? 0u : 4u;
++    u32 m = method, stored = 0u;
++    for (u32 i = 0; i < count; i++, m += step) {
++        const u32 arg = ps3_bswap32(gm_load32(d + (size_t)i * 4u));
++        const u32 mm = m & 0x1FFCu;                    /* the engine's mask: m < 0xE000 here */
++        if (__builtin_expect(verify, 0)) gcm_direct_verify_word(dr, api, mm, arg);
++        else if (rsx_dispatch_try_direct(dr, dtab, dirty, mm >> 2, arg)) stored++;
++        else api->method(dr, mm, arg);
++    }
++    return stored;
 +}
 +/* The header at s_fifo_getoff has had its unit of the budget taken by the
 + * caller's loop test; each further one is taken here, as that test would
@@ -8657,7 +8731,7 @@ index 73b7e71e..888306c2 100644
 +    }
 +    s_fwk_lim_ready = 1;
 +}
-+static __attribute__((noinline)) u32 gcm_fast_walk_run(const u32 put, int budget, const int park_last)
++static __attribute__((noinline)) u32 gcm_fast_walk_run(const u32 put, int budget, const int park_last, const int direct)
 +{
 +    const u32 off0 = s_fifo_getoff;
 +    u32 off = off0;
@@ -8673,6 +8747,17 @@ index 73b7e71e..888306c2 100644
 +    const u8* const page = vm_ptr8(pg_ea);             /* the IO page in host memory */
 +    const int burst = gcm_fast_burst();
 +    u32 refused = 1u;
++    /* GCM_DIRECT_STORE: the register file for this run, or the capture armed
++     * for it. Nothing this run calls changes the answer but an engine
++     * shutdown, which is another thread's and no more in step with the
++     * walker's calls than it ever was. */
++    rsx_dispatch* dr = NULL; const rsx_dsp_direct_api* dapi = NULL;
++    const u8* dtab = NULL; const u8* ddirty = NULL; int darmed = 0; u32 dn = 0;
++    if (__builtin_expect(direct, 0) && (dapi = rsx_dsp_direct_api_p) != NULL) {
++        dr = dapi->target();
++        if (dr) { dtab = dapi->direct_tab; ddirty = dapi->dirty_x; }
++        else { dapi->arm(1); darmed = 1; }
++    }
 +    /* Walker-thread state no engine call reads: kept in registers, stored on
 +     * the way out. get and the frame's byte count are stored per header. */
 +    u32 tr_i = s_tr_i, ring_off = s_last_ring_off, n = 0;
@@ -8695,7 +8780,8 @@ index 73b7e71e..888306c2 100644
 +        tr_i++;
 +        if (count) {
 +            const u8* const d = p + 4;
-+            if (!ni && count > 1u && burst)
++            if (dr) dn += gcm_direct_feed(dr, dapi, dtab, ddirty, method, d, count, ni, burst, direct == 2);
++            else if (!ni && count > 1u && burst)
 +                rsx_draw_engine_methods_be(method, d, count);
 +            else if (!ni) for (u32 i = 0; i < count; i++)
 +                rsx_draw_engine_method(method + i * 4u, ps3_bswap32(gm_load32(d + (size_t)i * 4u)));
@@ -8709,11 +8795,13 @@ index 73b7e71e..888306c2 100644
 +        n++;
 +        if (n >= GCM_FAST_WALK_MAX || off == put || budget <= 0 || (off >> 20) != pg) { refused = 0u; break; }
 +    }
++    if (darmed) dapi->arm(0);
 +    if (n) {
 +        /* One page, so the run is one stretch of it: its bytes are how far get moved. */
 +        const u32 bytes = off - off0;
 +        s_tr_i = tr_i; s_last_ring_off = ring_off; s_walk_bytes += bytes;
 +        s_fwk_fast += n; s_fwk_words += (bytes >> 2) - n; s_fwk_runs++; GCM_FAST_WALK_NOTE(n);
++        if (dr) { s_dst_direct += dn; s_dst_called += (bytes >> 2) - n - dn; }
 +    }
 +    return (n << 1) | refused;
  }
@@ -8724,7 +8812,7 @@ index 73b7e71e..888306c2 100644
      { static unsigned _n = 0; static unsigned long long _t0 = 0;
        extern unsigned long long ps3_ms_now(void);
        _n++;
-@@ -1594,7 +2621,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1594,7 +2709,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * short of `put` every tick is the signature of a FIFO that can never
       * catch up, and the reason is the whole diagnosis. */
      const char* why = "caught-up";
@@ -8732,13 +8820,14 @@ index 73b7e71e..888306c2 100644
 +    /* GCM_FAST_WALK: sampled once a drain, so a drain is walked one way. */
 +    const int fw_knob = gcm_fast_walk_knob();
 +    const int fast_walk = fw_knob && rsx_ab_on();
++    const int fw_direct = fast_walk ? gcm_direct_store_knob() : 0;   /* GCM_DIRECT_STORE */
 +    int fw_refused = 0;                       /* the loop left this header to the walker */
 +    const unsigned long long fw_fast0 = s_fwk_fast;
      while (s_fifo_getoff != put && budget-- > 0) {
 +        if (__builtin_expect(fast_walk, 0)) {
 +            if (fw_refused) fw_refused = 0;
 +            else if (!gcm_fifo_dbg() && gcm_fast_words() && gcm_lean_state()) {
-+                const u32 r = gcm_fast_walk_run(put, budget, park_last);
++                const u32 r = gcm_fast_walk_run(put, budget, park_last, fw_direct);
 +                if (r >> 1) { budget -= (int)(r >> 1) - 1; fw_refused = (int)(r & 1u); continue; }
 +                /* took none: this header is the walker's, the next is tried again */
 +            }
@@ -8746,7 +8835,7 @@ index 73b7e71e..888306c2 100644
          u32 ea = gcm_io2ea(s_fifo_getoff);
          if (!ea) {
              /* get is sitting on an IO offset with no mapping -- the title
-@@ -1608,7 +2649,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1608,7 +2738,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
              static u32 last_bad; static int n;
              if (s_fifo_getoff != last_bad || n < 4) {
                  last_bad = s_fifo_getoff;
@@ -8755,7 +8844,7 @@ index 73b7e71e..888306c2 100644
                      fprintf(stderr, "[cellGcmSys] FIFO get=0x%08X has no IO "
                              "mapping -- resyncing to put=0x%08X\n",
                              s_fifo_getoff, put);
-@@ -1617,7 +2658,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1617,7 +2747,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
              why = "no-io-mapping";
              break;
          }
@@ -8770,7 +8859,7 @@ index 73b7e71e..888306c2 100644
          /* Only remember offsets BELOW put -- those are positions in the
           * ring the title is writing. A park in another region is where the
           * walker gave up, not how far it got through the ring. */
-@@ -1626,6 +2673,29 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1626,6 +2762,29 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
          u32 type = w >> 29;
@@ -8800,7 +8889,7 @@ index 73b7e71e..888306c2 100644
  
          if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
              /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
-@@ -1647,6 +2717,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1647,6 +2806,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                if (dbg && (flips <= 8ull || (flips % 200ull) == 0))
                    fprintf(stderr, "[flipword] %llu FIFO flip words decoded%c",
                            flips, 10); }
@@ -8810,7 +8899,7 @@ index 73b7e71e..888306c2 100644
              if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
                  /* Queued by _cellGcmSetFlipCommand, which already did the
                   * guest-visible half of the request. */
-@@ -1665,18 +2738,23 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1665,18 +2827,23 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * "Command Buffer Overflow" forever. Past the threshold keep
               * draining -- the intermediate presents are frames we are too far
               * behind to show anyway. No-op for a title that is keeping up. */
@@ -8841,7 +8930,7 @@ index 73b7e71e..888306c2 100644
                /* A JUMP to its own address is the "park the RSX here" idiom:
                 * the title leaves it at the write head so the GPU stops if it
                 * catches up, and overwrites it when the next segment is
-@@ -1690,8 +2768,34 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1690,8 +2857,34 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     * park standing -- it only patches a park when it reuses that
                     * block. Waiting for a patch that will not come freezes the
                     * FIFO for the rest of the run, so follow the write head. */
@@ -8878,7 +8967,7 @@ index 73b7e71e..888306c2 100644
                    break;
                }
                s_fifo_getoff = tgt; }
-@@ -1699,7 +2803,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1699,7 +2892,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
          }
          if ((w & 3) == 2) {                    /* CALL: offset | 2 */
              { u32 tgt = w & 0x1FFFFFFCu;
@@ -8889,7 +8978,7 @@ index 73b7e71e..888306c2 100644
                s_fifo_calloff = s_fifo_getoff + 4;
                s_fifo_getoff  = tgt; }
              continue;
-@@ -1709,6 +2815,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1709,6 +2904,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
              s_fifo_calloff = 0;
              continue;
          }
@@ -8907,7 +8996,7 @@ index 73b7e71e..888306c2 100644
          if (type == 0 || type == 2) {          /* method (incrementing / NI) */
              u32 count  = (w >> 18) & 0x7FF;
              u32 method = w & 0x1FFCu;
-@@ -1754,8 +2871,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1754,8 +2960,26 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      u32 m = (type == 0) ? method + i * 4 : method;
                      u32 v = vm_read32(dea);
                      u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
@@ -8936,7 +9025,7 @@ index 73b7e71e..888306c2 100644
                      if (m == 0x64u)      s_sema_offset = v;
                      else if (m == 0x6Cu) vm_write32(la, v);
                      else if (m == 0x68u && vm_read32(la) != v) {
-@@ -1763,16 +2898,74 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1763,16 +2987,74 @@ static void gcm_rsx_process_fifo_unlocked(void)
               * the hardware does. Off by default: a title whose label nothing
               * ever writes would wedge the drain permanently, and RELEASE on
               * its own is the half that unblocks a waiting guest. */
@@ -9015,7 +9104,7 @@ index 73b7e71e..888306c2 100644
              for (u32 i = 0; i < count; i++) {
                  u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                  if (!dea) break;
-@@ -1840,7 +3033,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1840,7 +3122,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    { static u32 vw = 1;
                      if (vw == 1) { const char* e = getenv("GCM_VAL_WATCH"); vw = e ? (u32)strtoul(e, 0, 16) : 0; }
                      if (vw && dw == vw) {
@@ -9024,7 +9113,7 @@ index 73b7e71e..888306c2 100644
                              printf("[valwatch] subch=%u method=0x%04X = 0x%08X get=0x%X%c", subch, m, vw, s_fifo_getoff, 10);
                      } }
                    /* ...and surface offsets (colour 0x210/0x218/0x288/0x28C, zeta 0x214) and texture 1 offset */
-@@ -1895,7 +3088,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1895,7 +3177,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  } else if (mfull == 0xE920u || mfull == 0xE924u) {
                      cellGcmSetFlipCommand(dw & 7u);
                  } else if (subch == 0 || (subch == 1 && !s1_2d)) {
@@ -9041,7 +9130,7 @@ index 73b7e71e..888306c2 100644
                      /* NV406E_SET_REFERENCE: queue the fence value for PACED
                       * publication (gcm_ref_publish below) instead of letting a
                       * later fence in the same batch overwrite it. */
-@@ -1906,7 +3107,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1906,7 +3196,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                       * tells the title every queried object is occluded. */
                      if (m == 0x1800) {
                          const u32 v = dw, idx = (v & 0xFFFFFFu) / 16u;
@@ -9050,7 +9139,7 @@ index 73b7e71e..888306c2 100644
                          if (idx < CELL_GCM_MAX_REPORT_COUNT) {
                              s_report_data[idx].timestamp = get_timestamp_ns();
                              s_report_data[idx].value = (v >> 24) == 1u ? 0xFFFFu : 0u;
-@@ -1916,14 +3117,31 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1916,14 +3206,31 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      gcm_2d_method(subch, m, dw);
                  }
              }
@@ -9083,7 +9172,7 @@ index 73b7e71e..888306c2 100644
      /* Walker watchdog. Everything above recovers from a *recognised* stall --
       * a branch we cannot take, a park the title abandoned. A walker that stops
       * for any other reason simply freezes `get` for the rest of the run and
-@@ -1955,7 +3173,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1955,7 +3262,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
        if (passes && budget <= 0 && s_fifo_getoff != put) {
            if (++burned >= passes) {
                static int n = 0;
@@ -9092,7 +9181,7 @@ index 73b7e71e..888306c2 100644
                    fprintf(stderr, "[cellGcmSys] FIFO walker circling (get=0x%08X, "
                            "put=0x%08X, full budget burned x%d) -- following the "
                            "write head\n", s_fifo_getoff, put, burned);
-@@ -1964,8 +3182,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1964,8 +3271,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
            }
        } else burned = 0; }
  
@@ -9116,7 +9205,7 @@ index 73b7e71e..888306c2 100644
            if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
                               gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
        } else { stuck = 0; last = s_fifo_getoff; } }
-@@ -1974,6 +3206,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1974,6 +3295,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
       * value stays observable to equality-waiters. The wrap recycle path polls
       * the drained EA. */
@@ -9125,7 +9214,7 @@ index 73b7e71e..888306c2 100644
      if (getenv("GCM_DRAINDBG")) {
          static int n2 = 0;
          if (n2++ % 60 == 0)
-@@ -2057,7 +3291,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2057,7 +3380,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  s_fifo_getoff = io_begin;                          /* get */
                  put = io_begin;
                  static int n = 0;
@@ -9134,7 +9223,7 @@ index 73b7e71e..888306c2 100644
                      fprintf(stderr, "[cellGcmSys] recycled the title's own ring "
                              "(ctx=0x%08X begin=0x%08X end=0x%08X) -- its callback "
                              "does not%c", ctx, begin, end, 10);
-@@ -2139,7 +3373,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
+@@ -2139,7 +3462,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      while (g_gcm_fifo_drained_ea != begin && spins < 2000) { Sleep(1); spins++; }
      if (spins >= 2000) {
          static int warned = 0;
@@ -9143,7 +9232,7 @@ index 73b7e71e..888306c2 100644
              printf("[cellGcmSys] fifo recycle: drain stalled (drained=0x%08X begin=0x%08X)\n",
                     g_gcm_fifo_drained_ea, begin);
      }
-@@ -2247,7 +3481,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+@@ -2247,7 +3570,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
            }
        } }
  
@@ -9152,7 +9241,7 @@ index 73b7e71e..888306c2 100644
          fprintf(stderr, "[FLIP] SetFlipCommand(buf=%u) set=%d\n",
                  bufferId, bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM ? s_display_buffer_set[bufferId] : -1); }
      if (bufferId >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM)
-@@ -2260,14 +3494,27 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+@@ -2260,14 +3583,27 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      /* in_fifo: the flip sits in the command stream as a GCM_FLIP_MARKER, and
       * the drain does this half when it reaches it (see the 0xFEAD case). */
      if (!in_fifo) {
@@ -9180,7 +9269,7 @@ index 73b7e71e..888306c2 100644
  
      /* Invoke via OPD resolution, not a raw call into guest code.
       *
-@@ -2310,9 +3557,19 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+@@ -2310,9 +3646,19 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
       * while the guest may be between advancing current and flushing: put
       * then lands on begin, the guest's closing fence is never executed, and
       * it spins on `ref` for good. Safe when the walker has left the head of
@@ -9202,7 +9291,7 @@ index 73b7e71e..888306c2 100644
          s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN) {
          vm_write32(cur + 4, 0x20000000u | io_begin);   /* JUMP -> begin */
          vm_write32(ctx + 8, begin);
-@@ -2571,7 +3828,7 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
+@@ -2571,7 +3917,7 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
      printf("[cellGcmSys] WARNING: AddressToOffset failed for 0x%08X\n", address);
      vm_write32(off_ea, 0);
      { static int _d = -1; if (_d < 0) _d = getenv("A2O_FAILDBG") ? 1 : 0;
@@ -9211,7 +9300,7 @@ index 73b7e71e..888306c2 100644
            fprintf(stderr, "[A2O] FAILED ea=0x%08X (not in local or IO space)%c",
                    address, 10); } }
      return CELL_GCM_ERROR_FAILURE;
-@@ -2818,7 +4075,7 @@ CellGcmReportData* cellGcmGetReportDataAddress(u32 index)
+@@ -2818,7 +4164,7 @@ CellGcmReportData* cellGcmGetReportDataAddress(u32 index)
   * walker fills it). Unregistered, every call returned a faked 0. */
  u32 cellGcmGetReport(u32 type, u32 index)
  {
@@ -9220,7 +9309,7 @@ index 73b7e71e..888306c2 100644
        if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 8 || (n % 2000) == 0) printf("[cellGcmSys] GetReport(type=%u, index=%u) -> %u%c", type, index,
                            index < CELL_GCM_MAX_REPORT_COUNT ? s_report_data[index].value : 0u, 10); }
      if (index >= CELL_GCM_MAX_REPORT_COUNT) return 0;
-@@ -2960,7 +4217,7 @@ u32 cellGcmGetTiledPitchSize(u32 size)
+@@ -2960,7 +4306,7 @@ u32 cellGcmGetTiledPitchSize(u32 size)
              if (s_valid_pitches[i] >= size) { r = s_valid_pitches[i]; break; }
          }
      }
@@ -13811,7 +13900,7 @@ index 1616f655..2487568e 100644
               * (IO-mapped) -- and count nonzero bytes over the whole plane for each.
               * If the plane the game declares (loc bits fmt&3) is zero but the OTHER
 diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
-index 78de69b6..8985115b 100644
+index 78de69b6..da50cc49 100644
 --- a/libs/video/rsx_dispatch.c
 +++ b/libs/video/rsx_dispatch.c
 @@ -1,4 +1,5 @@
@@ -13820,7 +13909,12 @@ index 78de69b6..8985115b 100644
  #include <stdio.h>
  /*
   * ps3recomp - NV4097 method dispatcher (Track B / LAYER 2)
-@@ -47,6 +48,9 @@
+@@ -43,10 +44,14 @@
+  */
+ 
+ #include "rsx_dispatch.h"
++#include "rsx_ab.h"        /* PS3RECOMP_AB_PERIOD: RSX_DSP_CONST_PACKET in the on half only */
+ 
  #include <string.h>
  #include <stdio.h>
  #include <stdlib.h>
@@ -13830,7 +13924,7 @@ index 78de69b6..8985115b 100644
  
  #define M_DMA_COLOR1            0x018C
  #define M_DMA_COLOR0            0x0194
-@@ -145,9 +149,12 @@ static void mark_class(rsx_dispatch* rsx, u32 method, u32 count, u8 klass)
+@@ -145,9 +150,12 @@ static void mark_class(rsx_dispatch* rsx, u32 method, u32 count, u8 klass)
          rsx->klass[(method >> 2) + i] = klass;
  }
  
@@ -13843,7 +13937,7 @@ index 78de69b6..8985115b 100644
      if (sink)
          rsx->sink = *sink;
  
-@@ -173,6 +180,12 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+@@ -173,6 +181,12 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
       * clear consumers, mirroring COLOR_MASK/FRONT_FACE above. */
      rsx->regs[0x1D8C >> 2] = 0xFFFFFF00u;
  
@@ -13856,7 +13950,7 @@ index 78de69b6..8985115b 100644
      /* Execution methods */
      mark_class(rsx, M_VERTEX_BEGIN_END,  1, RSX_DSP_CLASS_EXEC);
      mark_class(rsx, M_VB_VERTEX_BATCH,   1, RSX_DSP_CLASS_EXEC);
-@@ -232,8 +245,60 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+@@ -232,8 +246,53 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
      mark_class(rsx, M_NV4097_NOP,           1, RSX_DSP_CLASS_EXEC);
  }
  
@@ -13894,20 +13988,13 @@ index 78de69b6..8985115b 100644
 +    done = 1;
 +}
 +
-+/* tex_wgen: register index -> texture unit. 0x1840..0x187C is CONTROL3 of
-+ * unit (idx - 0x610); 0x1A00..0x1BFC is eight words per unit. One compare
-+ * on the store path for a write that changes nothing. Call BEFORE the store.
-+ * st_dirty rides on the same compare. */
-+_Static_assert(RSX_DSP_NUM_TEXTURES == 16, "dsp_tex_wgen maps 0x1840 + 4*16 and 0x1A00 + 0x20*16");
++/* tex_wgen and st_dirty of a store: rsx_dsp_note_store (rsx_dispatch.h), one
++ * compare on the store path for a write that changes nothing. Call BEFORE
++ * the store. */
++_Static_assert(RSX_DSP_NUM_TEXTURES == 16, "rsx_dsp_note_store maps 0x1840 + 4*16 and 0x1A00 + 0x20*16");
 +static inline void dsp_tex_wgen(rsx_dispatch* rsx, u32 idx, u32 arg)
 +{
-+    if (rsx->regs[idx] != arg) {
-+        rsx->st_dirty |= (u32)s_dirty_x[idx] ^ RSX_DSP_DIRTY_STATE;
-+        if (__builtin_expect(idx - 0x610u < 0xF0u, 0)) {
-+            if (idx < 0x620u) rsx->tex_wgen[idx - 0x610u]++;
-+            else if (idx >= 0x680u) rsx->tex_wgen[(idx - 0x680u) >> 3]++;
-+        }
-+    }
++    rsx_dsp_note_store(rsx, s_dirty_x, idx, arg);
 +}
 +
  void rsx_dispatch_seed_registers(rsx_dispatch* rsx, const u32* regs, u32 count)
@@ -13917,7 +14004,7 @@ index 78de69b6..8985115b 100644
      if (count > RSX_DSP_NUM_REGS)
          count = RSX_DSP_NUM_REGS;
      memcpy(rsx->regs, regs, count * sizeof(u32));
-@@ -244,6 +309,7 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
+@@ -244,6 +303,7 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
      if (count > RSX_DSP_VP_WORDS)
          count = RSX_DSP_VP_WORDS;
      memcpy(rsx->vp, words, count * sizeof(u32));
@@ -13925,7 +14012,7 @@ index 78de69b6..8985115b 100644
  }
  
  void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, u32 count)
-@@ -381,6 +447,10 @@ static u32 s_ed_flips, s_ed_n, s_ed_packets, s_ed_printed;
+@@ -381,6 +441,26 @@ static u32 s_ed_flips, s_ed_n, s_ed_packets, s_ed_printed;
  static u32 s_ed_m[24], s_ed_a[24];
  static int s_ed_on = -1; static u32 s_ed_from;
  
@@ -13933,10 +14020,26 @@ index 78de69b6..8985115b 100644
 +static u8 s_direct[RSX_DSP_NUM_REGS];
 +static int s_direct_on = -1;
 +
++/* GCM_DIRECT_STORE (rsx_dispatch.h): the walker's capture. s_dsp_cold is
++ * "RSX_EMPTY_DRAW_LOG is unread or on, or a capture is armed": the one test
++ * rsx_dispatch_method made at this point, now for both. */
++static int s_dsp_cold = 1, s_dsp_arm;
++static rsx_dispatch* s_dsp_captured;
++static void dsp_direct_arm(int on) { s_dsp_arm = on; if (on) s_dsp_cold = 1; }
++static rsx_dispatch* dsp_direct_target(void)
++{
++    rsx_dispatch* const r = s_dsp_captured;
++    return (r && r->direct_live == RSX_DSP_DIRECT_LIVE && s_ed_on == 0 && s_direct_on == 1) ? r : NULL;
++}
++static const rsx_dsp_direct_api s_dsp_direct_api = {
++    s_direct, s_dirty_x, dsp_direct_target, dsp_direct_arm, rsx_dispatch_method, rsx_dispatch_methods_be
++};
++const rsx_dsp_direct_api* rsx_dsp_direct_api_p = &s_dsp_direct_api;
++
  void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
  {
      method &= 0xFFFFC;
-@@ -392,30 +462,46 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+@@ -392,30 +472,48 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
       * constants. Drop it, and say what it was. */
      if (idx >= RSX_DSP_NUM_REGS) {
          static int n = 0;
@@ -13956,7 +14059,8 @@ index 78de69b6..8985115b 100644
 -                fprintf(stderr, "[rsx empty-draw] flip=%u prim=%u methods(%u):", s_ed_flips, rsx->current_primitive, s_ed_n);
 -                for (u32 i = 0; i < s_ed_n && i < 24; i++) fprintf(stderr, " %04X=%08X", s_ed_m[i], s_ed_a[i]);
 -                fputc('\n', stderr);
-+    if (__builtin_expect(s_ed_on != 0, 0)) {
++    if (__builtin_expect(s_dsp_cold != 0, 0)) {
++        if (s_dsp_arm) { s_dsp_arm = 0; s_dsp_captured = rsx; rsx->direct_live = RSX_DSP_DIRECT_LIVE; }
 +        if (s_ed_on < 0) { const char* e = getenv("RSX_EMPTY_DRAW_LOG"); s_ed_on = e ? 1 : 0; s_ed_from = e ? (u32)atoi(e) : 0; }
 +        if (s_ed_on) {
 +            if (method == M_GCM_FLIP_HEAD_0 || method == M_GCM_FLIP_HEAD_1 || method == M_GCM_DRIVER_FLIP) s_ed_flips++;
@@ -13976,6 +14080,7 @@ index 78de69b6..8985115b 100644
 -            if (method == M_INLINE_ARRAY || method == M_VB_VERTEX_BATCH || method == M_VB_INDEX_BATCH) s_ed_packets++;
 -            if (s_ed_n < 24) { s_ed_m[s_ed_n] = method; s_ed_a[s_ed_n] = arg; } s_ed_n++;
          }
++        s_dsp_cold = s_ed_on;
      }
      rsx->seen[idx]++;
 +    dsp_tex_wgen(rsx, idx, arg);
@@ -13997,7 +14102,7 @@ index 78de69b6..8985115b 100644
      /* Transform program upload window: word goes to instruction slot
       * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
       * vec4 (hardware auto-increment, confirmed against the RPCS3 oracle). */
-@@ -423,8 +509,10 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+@@ -423,8 +521,10 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
          const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
          u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
          const u32 pos = *load * 4 + lane;
@@ -14009,7 +14114,7 @@ index 78de69b6..8985115b 100644
          if (lane == 3)
              (*load)++;
          return;
-@@ -548,10 +636,81 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+@@ -548,10 +648,109 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
          break;
  
      default:
@@ -14039,6 +14144,17 @@ index 78de69b6..8985115b 100644
 +    return __builtin_bswap32(x);
 +#endif
 +}
++/* RSX_DSP_CONST_PACKET (below): the knob, and the A/B half re-read every
++ * 1024th constant packet (rsx_ab_on reads the clock while an A/B runs). */
++static int dsp_const_packet_on(void)
++{
++    static int knob = -1, live = 1;
++    static u32 n;
++    if (__builtin_expect(knob < 0, 0)) { const char* e = getenv("RSX_DSP_CONST_PACKET"); knob = (e && *e == '1') ? 1 : 0; }
++    if (!knob) return 0;
++    if (!(n++ & 1023u)) live = rsx_ab_on();
++    return live;
++}
 +void rsx_dispatch_methods_be(rsx_dispatch* rsx, u32 method, const u8* be, u32 count)
 +{
 +    static int const_log = -1;
@@ -14047,6 +14163,23 @@ index 78de69b6..8985115b 100644
 +    /* s_ed_on and s_direct_on are 0/1 once rsx_dispatch_method has run. */
 +    const int plain = !const_log && s_ed_on == 0 && s_direct_on >= 0 && count &&
 +                      (u64)(method >> 2) + count <= RSX_DSP_NUM_REGS;
++    /* RSX_DSP_CONST_PACKET=1 (default 0; in the on half of
++     * PS3RECOMP_AB_PERIOD): the way a title loads constants
++     * (cellGcmSetVertexProgramConstants) is ONE packet from
++     * VP_UPLOAD_CONST_ID, the load pointer and then the rows -- which the
++     * window test below never took, so all of a frame's constant words went
++     * through rsx_dispatch_method one by one. With it the packet's first word
++     * is taken exactly as the loop at the bottom takes it (a learned plain
++     * store, or the call), then the rest -- now a packet that starts at the
++     * window -- goes the window's way, the slot base read after that word set
++     * it. Every word in packet order, as before.
++     * tests/test_dispatch_burst.c (with the knob set) checks it. */
++    if (plain && method == M_VP_UPLOAD_CONST_ID && count >= 2u && count <= 33u && dsp_const_packet_on()) {
++        const u32 idx = method >> 2, arg = dsp_be32(be);
++        if (s_direct[idx] & (u8)s_direct_on) { rsx->seen[idx]++; dsp_tex_wgen(rsx, idx, arg); rsx->regs[idx] = arg; }
++        else rsx_dispatch_method(rsx, method, arg);
++        method += 4u; be += 4; count--;
++    }
 +    if (plain && method >= M_VP_UPLOAD_CONST &&
 +        method + (count - 1u) * 4u < M_VP_UPLOAD_CONST + 32 * 4) {
 +        const u32 base_slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
@@ -14092,10 +14225,10 @@ index 78de69b6..8985115b 100644
  
  u32 rsx_dsp_clear_color(const rsx_dispatch* rsx)
 diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
-index 176efc44..1964155e 100644
+index 176efc44..2869666d 100644
 --- a/libs/video/rsx_dispatch.h
 +++ b/libs/video/rsx_dispatch.h
-@@ -150,7 +150,38 @@ struct rsx_dispatch {
+@@ -150,7 +150,49 @@ struct rsx_dispatch {
      u32   imm_dropped;                /* vertices past RSX_DSP_IMM_MAX      */
      u32   pair_packets;               /* array/index/inline packets this pair */
      float imm_vert[RSX_DSP_IMM_MAX][RSX_DSP_NUM_VERTEX_ATTR][4];
@@ -14128,13 +14261,24 @@ index 176efc44..1964155e 100644
 +     *                        pointers (vp_gen and constants[] carry those).
 +     * A register this list does not name is STATE: unknown means dirty. */
 +    u32 st_dirty;
++
++    /* GCM_DIRECT_STORE: RSX_DSP_DIRECT_LIVE while this is the register file
++     * the FIFO walker's captured pointer may store into (see
++     * rsx_dsp_direct_api). Set by rsx_dispatch_method when it takes an armed
++     * call; zero after rsx_dispatch_init and after an owner clears its state
++     * (the draw engine's shutdown memsets its whole struct, ready flag and
++     * register file together), so "live" is "the owner's entry point would
++     * have passed the word on". Nothing else reads it. Last: no offset above
++     * moves. */
++    u32 direct_live;
  };
 +#define RSX_DSP_DIRTY_STATE 1u
 +#define RSX_DSP_DIRTY_TEX   2u
++#define RSX_DSP_DIRECT_LIVE 0x44535031u
  
  /* ---- lifecycle -------------------------------------------------------- */
  
-@@ -165,6 +196,11 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words,
+@@ -165,6 +207,75 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words,
  /* Dispatch one register write. */
  void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
  
@@ -14142,6 +14286,70 @@ index 176efc44..1964155e 100644
 + * `method`, the next for method + 4, ... Exactly what count
 + * rsx_dispatch_method calls would leave and call, in the same order. */
 +void rsx_dispatch_methods_be(rsx_dispatch* rsx, u32 method, const u8* be, u32 count);
++
++/* ---- GCM_DIRECT_STORE: plain stores without the call -------------------- *
++ *
++ * Most FIFO headers are one word for a method that is a plain register store
++ * (RSX_DSP_DIRECT's table). The walker's header loop paid two calls across
++ * files for each (rsx_draw_engine_method -> rsx_dispatch_method) to do three
++ * stores. With this table the loop does them itself, and calls
++ * rsx_dispatch_method / rsx_dispatch_methods_be without the engine's
++ * forwarding function for everything else.
++ *
++ * rsx_dsp_note_store() is the one definition of what a store does besides
++ * the store (st_dirty, tex_wgen); rsx_dispatch.c uses it too.
++ *
++ * The walker does not link against the dispatcher (its tests stub the
++ * engine), so the table reaches it through rsx_dsp_direct_api_p: a weak NULL
++ * in cellGcmSys.c, the real table in rsx_dispatch.c. NULL = not linked =
++ * the walker makes the calls it always made.
++ *
++ * Whose register file: nobody hands the walker a pointer. It arms a capture
++ * (arm(1)), makes its ordinary rsx_draw_engine_method calls, and the first
++ * one that arrives in rsx_dispatch_method records that rsx and marks it live
++ * (direct_live). target() returns it while it is still marked and while the
++ * dispatcher's own conditions for "a method in direct_tab is a plain store"
++ * hold (RSX_DSP_DIRECT on, RSX_EMPTY_DRAW_LOG off; both read by then), NULL
++ * otherwise. Walker thread only. */
++typedef struct rsx_dsp_direct_api {
++    const u8* direct_tab;             /* [RSX_DSP_NUM_REGS] 1 = plain store   */
++    const u8* dirty_x;                /* [RSX_DSP_NUM_REGS] see note_store    */
++    rsx_dispatch* (*target)(void);
++    void (*arm)(int on);
++    void (*method)(rsx_dispatch* rsx, u32 method, u32 arg);
++    void (*methods_be)(rsx_dispatch* rsx, u32 method, const u8* be, u32 count);
++} rsx_dsp_direct_api;
++extern const rsx_dsp_direct_api* rsx_dsp_direct_api_p;
++
++/* What a write of `arg` to register idx sets besides the register, from the
++ * value it replaces: st_dirty (dirty_x[idx] is the bit set XOR
++ * RSX_DSP_DIRTY_STATE, so an entry nobody filled in reads as STATE) and the
++ * texture unit's tex_wgen (0x1840..0x187C is CONTROL3 of unit idx - 0x610;
++ * 0x1A00..0x1BFC is eight words per unit). Call BEFORE the store. */
++static inline void rsx_dsp_note_store(rsx_dispatch* rsx, const u8* dirty_x, u32 idx, u32 arg)
++{
++    if (rsx->regs[idx] != arg) {
++        rsx->st_dirty |= (u32)dirty_x[idx] ^ RSX_DSP_DIRTY_STATE;
++        if (__builtin_expect(idx - 0x610u < 0xF0u, 0)) {
++            if (idx < 0x620u) rsx->tex_wgen[idx - 0x610u]++;
++            else if (idx >= 0x680u) rsx->tex_wgen[(idx - 0x680u) >> 3]++;
++        }
++    }
++}
++
++/* 1 = register idx (< RSX_DSP_NUM_REGS) is a plain store and has been stored
++ * exactly as rsx_dispatch_method(rsx, idx << 2, arg) would have; 0 = nothing
++ * was touched, make the call. rsx and the two tables from target() and the
++ * api, both read after the last call that could have changed them. */
++static inline int rsx_dispatch_try_direct(rsx_dispatch* rsx, const u8* direct_tab,
++                                          const u8* dirty_x, u32 idx, u32 arg)
++{
++    if (!direct_tab[idx]) return 0;
++    rsx->seen[idx]++;
++    rsx_dsp_note_store(rsx, dirty_x, idx, arg);
++    rsx->regs[idx] = arg;
++    return 1;
++}
 +
  /* ---- decoded state getters -------------------------------------------- */
  
@@ -39805,10 +40013,10 @@ index 00000000..90bf9fe4
 +}
 diff --git a/libs/video/tests/test_dispatch_burst.c b/libs/video/tests/test_dispatch_burst.c
 new file mode 100644
-index 00000000..754a922f
+index 00000000..d8dab41f
 --- /dev/null
 +++ b/libs/video/tests/test_dispatch_burst.c
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,163 @@
 +/* rsx_dispatch_methods_be (GCM_FAST_BURST): one incrementing packet at once.
 + *
 + * The FIFO walker hands a whole incrementing run of method words to the draw
@@ -39832,6 +40040,8 @@ index 00000000..754a922f
 + *   cc -std=gnu17 -O2 -I include -I libs/video libs/video/tests/test_dispatch_burst.c \
 + *      libs/video/rsx_dispatch.c -o /tmp/t_burst
 + *   /tmp/t_burst; RSX_DSP_DIRECT=0 /tmp/t_burst      (both must end "ok")
++ *   RSX_DSP_CONST_PACKET=1 /tmp/t_burst; RSX_DSP_CONST_PACKET=1 RSX_DSP_DIRECT=0 /tmp/t_burst
++ *   (the load pointer + rows packet split at the window: same digest)
 + *
 + * The digest line is the same for both runs and for a build whose
 + * rsx_dispatch_methods_be is the plain word-by-word loop. */
@@ -39905,7 +40115,7 @@ index 00000000..754a922f
 +    g_d[0].h = g_d[1].h = 1469598103934665603ull;
 +    const u32 n_hot = (u32)(sizeof hot / sizeof hot[0]);
 +    int fails = 0;
-+    u64 n_const = 0, n_words = 0, n_const_changed = 0;
++    u64 n_const = 0, n_words = 0, n_const_changed = 0, n_ld = 0;
 +    for (int it = 0; it < packets && !fails; it++) {
 +        /* a new load pointer now and then, as libgcm sends before each block */
 +        if (rnd() % 3u == 0u) {
@@ -39921,6 +40131,9 @@ index 00000000..754a922f
 +        else if (k < 95) m0 = rnd() & 0xFFFCu;
 +        else           { m0 = rnd() & 0x1FFCu; count = 1u + rnd() % 2047u; }   /* a long run */
 +        if (m0 == 0x1F00u && (rnd() & 1u)) count = 4u * (1u + rnd() % 8u);
++        /* the load pointer and its rows in one packet, as libgcm sends them
++         * (and one row short of, at, and past the window's end: 32 + 1) */
++        if (m0 == 0x1EFCu && (rnd() & 1u)) count = (rnd() & 3u) ? 1u + 4u * (1u + rnd() % 8u) : 30u + rnd() % 6u;
 +        if (rnd() % 16u == 0u) count = rnd() % 3u;                             /* 0, 1 or 2 words */
 +        for (u32 i = 0; i < count; i++) {
 +            const u32 m = (m0 + i * 4u) & 0xFFFFCu;
@@ -39933,6 +40146,7 @@ index 00000000..754a922f
 +        }
 +        const u32 c0 = a->constants[7][1] ^ a->constants[100][2];
 +        if ((m0 & 0xFFFFCu) >= 0x1F00u && (u64)(m0 & 0xFFFFCu) + (u64)count * 4u <= 0x1F80u && count) n_const++;
++        if ((m0 & 0xFFFFCu) == 0x1EFCu && count >= 2u) n_ld++;
 +        n_words += count;
 +        g_cur = &g_d[0];
 +        rsx_dispatch_methods_be(a, m0, words, count);
@@ -39956,9 +40170,10 @@ index 00000000..754a922f
 +    mix_bytes(a->regs, sizeof a->regs); mix_bytes(a->seen, sizeof a->seen);
 +    mix_bytes(a->vp, sizeof a->vp); mix_bytes(a->constants, sizeof a->constants);
 +    printf("digest %016llx, %llu sink calls\n", (unsigned long long)g_d[0].h, (unsigned long long)g_d[0].calls);
-+    printf("[%s] %d packets, %llu words (%llu packets inside the constant window): burst and word-by-word agree\n",
-+           fails ? "FAIL" : "PASS", packets, (unsigned long long)n_words, (unsigned long long)n_const);
-+    if (!fails && (!n_const || !n_const_changed || !g_d[0].calls)) {
++    printf("[%s] %d packets, %llu words (%llu packets inside the constant window, %llu from the load pointer into it): "
++           "burst and word-by-word agree\n",
++           fails ? "FAIL" : "PASS", packets, (unsigned long long)n_words, (unsigned long long)n_const, (unsigned long long)n_ld);
++    if (!fails && (!n_const || !n_ld || !n_const_changed || !g_d[0].calls)) {
 +        printf("[FAIL] the stream never reached the constant window or a sink\n"); fails++;
 +    }
 +    free(a); free(b); free(words);
@@ -40571,6 +40786,446 @@ index b75424fe..54f0c7bf 100644
      printf("\n===========================================\n");
      printf("Results: %d passed, %d failed\n", g_pass, g_fail);
      return g_fail ? 1 : 0;
+diff --git a/libs/video/tests/test_gcm_direct_store.c b/libs/video/tests/test_gcm_direct_store.c
+new file mode 100644
+index 00000000..5ca187a0
+--- /dev/null
++++ b/libs/video/tests/test_gcm_direct_store.c
+@@ -0,0 +1,434 @@
++/* GCM_DIRECT_STORE: the walker's header loop storing plain-store words into
++ * the draw engine's register file itself (rsx_dispatch_try_direct), and
++ * calling the dispatcher without the engine's forwarding function, must leave
++ * exactly what the calls it replaces left: the same sink calls (clear, begin,
++ * end, the draw packets, inline arrays, flip) each made with the dispatcher
++ * and the walker in the same state, and the same whole rsx_dispatch (regs,
++ * seen, vp, constants, tex_wgen, st_dirty, vp_gen, the immediate-mode and
++ * inline accumulators) after every pass of every drain.
++ *
++ * test_gcm_fast_walk.c's stream and harness, with the engine's two entry
++ * points as rsx_draw_engine.c has them over the REAL rsx_dispatch.c (linked,
++ * not included: one binary per walker + dispatcher pair), sinks that log and
++ * that consume st_dirty the way the engine does, an "engine" that shuts down
++ * (memset, ready flag and register file together) and comes back between
++ * drains, and draw-shaped command groups that repeat values.
++ *
++ *   C="clang -std=gnu17 -O2 -w -I include -I libs/video -I ."
++ *   $C -c libs/video/rsx_dispatch.c -o dsp_new.o
++ *   $C libs/video/tests/test_gcm_direct_store.c dsp_new.o -Wl,-dead_strip -lobjc -pthread -o t_new
++ *   (reference: -DWALKER_C='"/old/cellGcmSys.c"' and /old/rsx_dispatch.c, built against its own header)
++ *   export GCM_PARK_GRACE_MS=600000 GCM_FIFO_BADWORD_WAIT_MS=0
++ *   FW_LOG=a.log ./t_old; FW_LOG=b.log ./t_new; GCM_FAST_WALK=1 FW_LOG=c.log ./t_new
++ *   GCM_FAST_WALK=1 GCM_DIRECT_STORE=1 FW_LOG=d.log ./t_new; GCM_FAST_WALK=1 GCM_DIRECT_STORE=2 FW_LOG=e.log ./t_new
++ *   all five logs and digest lines identical; stderr of the =1 run says how many words the loop stored,
++ *   of the =2 run how many it checked (0 mismatches).
++ *   also with RSX_DSP_DIRECT=0, RSX_EMPTY_DRAW_LOG=1, RSX_CONST_LOG=0,3 (the loop must stand down or
++ *   pass every word on), GCM_FAST_BURST=0, -DGCM_FAST_WALK_MAX=3; and all of it again with
++ *   RSX_DSP_CONST_PACKET=1 (the dispatcher's load pointer + rows packet split; the stream's
++ *   draws carry 0x1EFC packets of 1 + 4n words). -DDST_STATS adds the GCM_DIRECT_STORE line. */
++static unsigned long long s_fw_runs, s_fw_words, s_fk_runs, s_fk_headers;
++#define GCM_FAST_WORDS_NOTE(words) (s_fw_runs++, s_fw_words += (words))
++#define GCM_FAST_WALK_NOTE(headers) (s_fk_runs++, s_fk_headers += (headers))
++#ifndef WALKER_C
++#define WALKER_C "../cellGcmSys.c"
++#endif
++#include WALKER_C
++#include <sys/mman.h>
++#include <stdio.h>
++#include <stdlib.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_coh_notify_write_from_ppu(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++uint64_t spu_lockline_mask_range(uint32_t a, uint32_t n) { (void)a; (void)n; return 0; }
++void spu_lockline_lock_mask(uint64_t m) { (void)m; }
++void spu_lockline_unlock_mask(uint64_t m) { (void)m; }
++ps3_guest_caller_fn g_ps3_guest_caller;
++PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++u32 g_rsx_last_reference;
++void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
++int (*g_spu_put_order_hook)(uint32_t ea, uint32_t size, const uint8_t* src, uint32_t* offs, int max);
++void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
++void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }
++
++static u64 d_h = 1469598103934665603ull;
++static u64 n_eng, n_proc, n_user;
++static void d_mix(u64 v) { d_h = (d_h ^ v) * 1099511628211ull; }
++
++static void d_rec(u32 kind, u32 a, u32 b);
++void rsx_raise_user_cmd(uint32_t arg) { n_user++; d_rec(0x55, arg, 0); }
++void rsx_state_init(rsx_state* state) { (void)state; }
++int  rsx_process_method(rsx_state* state, u32 method, u32 data)
++{
++    (void)state; n_proc++; d_rec(0x50, method, data);
++    if (method == 0x50u) g_rsx_last_reference = data;     /* what the real one does for the walker */
++    return 0;
++}
++rsx_backend* rsx_get_backend(void) { return NULL; }
++int  rsx_draw_engine_enabled(void) { return 1; }
++/* Every engine call is logged with what the walker's state was when it was
++ * made (get, the CALL return slot, the last reference, the semaphore offset,
++ * the frame's bytes): a call that is the same word at another moment of the
++ * walk shows. The walker's private bookkeeping (trace ring, s_last_ring_off,
++ * s_walk_bytes, the IO pages marked) is compared after every pass. */
++static FILE* s_log;
++static u64 n_burst_calls, n_burst_words;
++static void d_rec(u32 kind, u32 a, u32 b)
++{
++    const u32 r[8] = { kind, a, b, s_fifo_getoff, s_fifo_calloff, g_rsx_last_reference, s_sema_offset, s_frame_bytes };
++    for (int k = 0; k < 8; k++) d_mix(r[k]);
++    if (s_log) fwrite(r, sizeof r, 1, s_log);
++}
++/* The engine: rsx_draw_engine.c's two entry points over the real dispatcher. */
++static struct { int ready; rsx_dispatch rsx; } g;
++static u64 n_sink, n_dirty_seen;
++static void d_sink(u32 kind, const rsx_dispatch* r, u32 a, u32 b)
++{
++    u32 tw = 0; for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) tw = tw * 31u + r->tex_wgen[u];
++    n_sink++; if (r->st_dirty != ~0u && r->st_dirty) n_dirty_seen++;
++    d_rec(kind, a, b);
++    d_rec(0xC0, r->st_dirty, tw);
++    d_rec(0xC1, (u32)r->in_begin_end, r->current_primitive);
++    d_rec(0xC2, r->vp_gen, r->inline_len);
++    d_rec(0xC3, r->imm_n, r->pair_packets);
++}
++static void k_clear(void* u, const rsx_dispatch* r, u32 mask) { (void)u; d_sink(0xA0, r, mask, 0); }
++static void k_begin(void* u, const rsx_dispatch* r, u32 p) { (void)u; d_sink(0xA1, r, p, 0); }
++/* END consumes the dirty bits, as PS3RECOMP_ENG_SAME_DRAW does: from here on
++ * a bit is set only by a value change. */
++static void k_end(void* u, const rsx_dispatch* r) { (void)u; d_sink(0xA2, r, 0, 0); ((rsx_dispatch*)r)->st_dirty = 0; }
++static void k_arrays(void* u, const rsx_dispatch* r, u32 f, u32 c) { (void)u; d_sink(0xA3, r, f, c); }
++static void k_index(void* u, const rsx_dispatch* r, u32 f, u32 c) { (void)u; d_sink(0xA4, r, f, c); }
++static void k_inline(void* u, const rsx_dispatch* r, const u8* data, u32 bytes)
++{ (void)u; u32 h = 2166136261u; for (u32 i = 0; i < bytes; i++) h = (h ^ data[i]) * 16777619u; d_sink(0xA5, r, bytes, h); }
++static void k_flip(void* u, const rsx_dispatch* r, u32 arg) { (void)u; d_sink(0xA6, r, arg, 0); }
++static void eng_init(void)
++{
++    rsx_dispatch_sink s = {0};
++    s.clear = k_clear; s.begin = k_begin; s.end = k_end; s.draw_arrays = k_arrays;
++    s.draw_index_array = k_index; s.inline_array = k_inline; s.flip = k_flip;
++    rsx_dispatch_init(&g.rsx, &s);
++    g.ready = 1;
++}
++static void eng_shutdown(void) { memset(&g, 0, sizeof g); }
++void rsx_draw_engine_method(u32 method, u32 arg)
++{
++    n_eng++;
++    if (!g.ready) return;
++    u32 m = (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu);
++    rsx_dispatch_method(&g.rsx, m, arg);
++}
++void rsx_draw_engine_methods_be(u32 method, const u8* be, u32 count)
++{
++    n_burst_calls++; n_burst_words += count; n_eng += count;
++    if (!g.ready || !count) return;
++    if (method != (method & 0x1FFCu) || (u64)method + (u64)(count - 1u) * 4u > 0x1FFCu) {
++        for (u32 i = 0; i < count; i++)
++            rsx_draw_engine_method(method + i * 4u,
++                                   ((u32)be[i * 4u] << 24) | ((u32)be[i * 4u + 1u] << 16) |
++                                   ((u32)be[i * 4u + 2u] << 8) | (u32)be[i * 4u + 3u]);
++        return;
++    }
++    rsx_dispatch_methods_be(&g.rsx, method, be, count);
++}
++/* The whole dispatcher, field by field (direct_live is the new file's own). */
++static void d_words(const void* p, size_t bytes)
++{
++    const u32* w = (const u32*)p; u64 h = d_h;
++    for (size_t i = 0; i < bytes / 4u; i++) h = (h ^ w[i]) * 1099511628211ull;
++    d_h = h;
++}
++static void dsp_digest(void)
++{
++    const rsx_dispatch* r = &g.rsx;
++    const u64 h0 = d_h;
++    d_mix((u64)g.ready);
++    d_words(r->regs, sizeof r->regs); d_words(r->seen, sizeof r->seen);
++    d_words(r->vp, sizeof r->vp); d_words(r->constants, sizeof r->constants);
++    d_words(r->tex_wgen, sizeof r->tex_wgen); d_words(r->klass, sizeof r->klass);
++    d_mix(r->st_dirty); d_mix(r->vp_gen); d_mix((u64)r->in_begin_end); d_mix(r->current_primitive);
++    d_mix(r->inline_len); d_mix(r->inline_dropped); d_mix(r->imm_mask); d_mix(r->imm_a0_dw); d_mix(r->imm_n);
++    d_mix(r->imm_dropped); d_mix(r->pair_packets);
++    d_words(r->imm_val, sizeof r->imm_val);
++    d_words(r->inline_data, r->inline_len & ~3u);
++    d_words(r->imm_vert, (size_t)(r->imm_n < RSX_DSP_IMM_MAX ? r->imm_n : RSX_DSP_IMM_MAX) * sizeof r->imm_vert[0]);
++    if (s_log) { const u32 q[8] = { 0xD2, (u32)d_h, (u32)(d_h >> 32), r->st_dirty, r->vp_gen, r->imm_n, r->inline_len, (u32)g.ready };
++                 fwrite(q, sizeof q, 1, s_log); }
++    (void)h0;
++}
++void rsx_draw_engine_note_flip(u32 buffer_id) { d_rec(0xF1, buffer_id, 0); }
++int  rsx_draw_engine_write_back_to(int l, u32 o, u32 p, int dl, u32 d) { (void)l; (void)o; (void)p; (void)dl; (void)d; return 0; }
++void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int  rsx_live_draw_enabled(void) { return 0; }
++void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
++int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
++void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
++int  rsx_live_draw_resolve_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h,
++                                u32 i, u32 j, u32 k, u32 l)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; return 0; }
++
++
++#define IO_ADDR   0x00100000u
++#define IO_SIZE   0x00800000u          /* eight 1 MB IO pages */
++#define CMD_SIZE  0x00080000u
++
++static uint32_t g_heap = 0x00A00000u;
++static u32 host_alloc(u32 size, u32 align)
++{
++    if (!align) align = 4;
++    g_heap = (g_heap + align - 1u) & ~(align - 1u);
++    u32 r = g_heap;
++    g_heap += size;
++    return r;
++}
++static void host_w32(u32 ea, u32 v) { vm_write32(ea, v); }
++
++static u64 rng = 0x9E3779B97F4A7C15ull;
++static u32 rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (u32)(rng >> 16); }
++
++static const u32 special[] = { 0x0050, 0x0064, 0x0068, 0x006C, 0x1800, 0x1D6C, 0x1D70, 0x1D74 };
++
++static u16 s_map[16];                              /* the IO table with every page mapped */
++static u32 io_ea(u32 io) { return ((u32)s_map[io >> 20] << 20) | (io & 0xFFFFFu); }
++static u32* cur;                                   /* the cursor the next word goes to */
++static void put_word(u32 v) { vm_write32(io_ea(*cur), v); *cur += 4; }
++static u64 n_words, n_hdrs;
++static u32 s_small;                                /* data words are rnd() & this (0 = any) */
++static void put_run(u32 type, u32 subch, u32 method, u32 count)
++{
++    method &= 0x1FFCu;
++    const u32 last = type == 0u && count ? method + (count - 1u) * 4u : method;
++    const u32 mask = (subch == 0u && method <= 0x6Cu && last >= 0x64u) ? 0x00000FFCu : 0xFFFFFFFFu;
++    const int report = subch == 0u && method <= 0x1800u && last >= 0x1800u;
++    put_word((type << 29) | (count << 18) | (subch << 13) | method);
++    for (u32 i = 0; i < count; i++)
++        put_word(report ? (((rnd() & 1u) + 1u) << 24) | ((rnd() % CELL_GCM_MAX_REPORT_COUNT) * 16u)
++                        : (s_small ? rnd() & s_small : rnd()) & mask);
++    n_words += count; n_hdrs++;
++}
++static int s_garbage = 1, s_hole = 1;
++/* One command of the mix; `sub` = inside a CALLed block (no CALL, flip, park). */
++static u32 s_parks[4096]; static u32 n_parks;
++static u32 s_sub;                                  /* where the next CALLed block goes */
++static void gen_op(int sub)
++{
++    const u32 k = rnd() % 1000u;
++    const u32 type = (rnd() % 5u == 0u) ? 2u : 0u;
++    u32 count = (rnd() % 9u == 0u) ? rnd() % 2048u : (rnd() % 3u ? 1u + rnd() % 3u : rnd() % 24u);
++    s_small = 0u;
++    if (k < 300u) {                                   /* plain NV4097 state */
++        put_run(type, 0u, 0x0200u + (rnd() & 0x1BFCu), count);
++    } else if (k < 520u) {                            /* a draw, as a title writes one: values that repeat */
++        s_small = 1u;
++        if (rnd() & 1u) { s_small = 0u; put_run(0u, 0u, 0x1EFCu, 1u + 4u * (rnd() % 5u)); s_small = 1u; }
++        for (u32 i = rnd() % 4u; i; i--) {
++            const u32 unit = rnd() % 16u;
++            switch (rnd() % 5u) {
++            case 0: put_run(0u, 0u, 0x1A00u + unit * 0x20u, 2u); break;
++            case 1: put_run(0u, 0u, 0x1A00u + unit * 0x20u + (rnd() % 8u) * 4u, 1u); break;
++            case 2: put_run(0u, 0u, 0x1840u + unit * 4u, 1u); break;
++            case 3: put_run(0u, 0u, 0x1A00u + unit * 0x20u, 8u); break;
++            default: put_run(2u, 0u, 0x1A0Cu + unit * 0x20u, 1u + rnd() % 3u); break;
++            }
++        }
++        for (u32 i = rnd() % 5u; i; i--)               /* state, vertex arrays, the quiet registers */
++            put_run(rnd() % 7u ? 0u : 2u, 0u, (rnd() & 1u) ? 0x0300u + (rnd() & 0x7Cu) : 0x1680u + (rnd() & 0x1FCu), 1u + (rnd() % 5u == 0u));
++        if (rnd() % 6u == 0u) put_run(0u, 0u, 0x1D8Cu, 3u);          /* clear values + CLEAR */
++        if (rnd() % 3u) {
++            s_small = 7u; put_run(0u, 0u, 0x1808u, 1u);
++            s_small = 0u;
++            switch (rnd() % 6u) {
++            case 5: for (u32 i = 1u + rnd() % 3u; i; i--) put_run(0u, 0u, 0x0300u + (rnd() & 0x7Cu), 1u); break;   /* state inside a pair with no packet */
++            case 0: put_run(2u, 0u, 0x1814u, 1u + rnd() % 3u); break;
++            case 1: put_run(2u, 0u, 0x1818u, 1u + rnd() % 40u); break;
++            case 2: put_run(0u, 0u, 0x1C00u + (rnd() & 0xFCu), 1u + rnd() % 8u); break;   /* VTX_ATTR_4F */
++            case 3: put_run(0u, 0u, 0x1880u + (rnd() & 0x7Cu), 1u + rnd() % 6u); break;   /* the other immediate ranges */
++            default: put_run(2u, 0u, 0x1824u, 1u + rnd() % 3u); break;
++            }
++            s_small = 0u; put_run(0u, 0u, 0x1808u, 1u);
++            vm_write32(io_ea(*cur - 4u), 0u);                         /* BEGIN_END(0) */
++        }
++        s_small = 0u;
++    } else if (k < 600u) {                            /* the program and constant windows and their pointers */
++        switch (rnd() % 5u) {
++        case 0: s_small = 0x1FFu; put_run(0u, 0u, 0x1E9Cu, 1u); s_small = 3u; put_run(type, 0u, 0x0B80u + (rnd() & 0x7Cu), count % 40u); break;
++        case 1: s_small = 0x3FFu; put_run(0u, 0u, 0x1EFCu, 1u); s_small = 0u; put_run(type, 0u, 0x1F00u + (rnd() & 0x7Cu), count % 40u); break;
++        case 2: put_run(type, 0u, 0x1EF8u + (rnd() & 0xCu), count % 44u); break;
++        case 3: put_run(type, 0u, 0x1FE0u + (rnd() & 0x1Cu), count % 20u); break;   /* runs past 0x1FFC */
++        default: put_run(type, 0u, 0x0B70u + (rnd() & 0x1Cu), count % 48u); break;
++        }
++        s_small = 0u;
++    } else if (k < 640u) {                            /* count 0, any method; NOP words */
++        if (rnd() & 1u) put_run(type, 0u, rnd() & 0x1FFCu, 0u);
++        else for (u32 i = rnd() % 6u + 1u; i; i--) put_word(0u), n_hdrs++;
++    } else if (k < 760u) {                            /* at, before, after or across a special method */
++        const u32 sm = special[rnd() % 8u];
++        const u32 back = (rnd() % 6u) * 4u;
++        put_run(type, 0u, sm >= back ? sm - back : sm, count % 12u + (rnd() % 8u ? 1u : 0u));
++    } else if (k < 800u) {                            /* anything at all on subchannel 0 */
++        put_run(type, 0u, rnd() & 0x1FFCu, count % 40u);
++    } else if (k < 850u) {                            /* other subchannels */
++        put_run(type, 1u + rnd() % 3u, rnd() & 0x1FFCu, count % 16u);
++    } else if (k < 860u) {
++        put_run(0u, 7u, 0x0B00u, 1u);
++    } else if (k < 880u) {                            /* a long upload */
++        put_run(type, 0u, 0x1F00u, 600u + rnd() % 1400u);
++    } else if (k < 930u) {                            /* JUMP over a gap of garbage, either form */
++        const u32 gap = rnd() % 40u;
++        const u32 tgt = *cur + 4u + gap * 4u;
++        put_word((rnd() & 1u) ? (0x20000000u | tgt) : (tgt | 1u));
++        for (u32 i = 0; i < gap; i++) put_word(rnd());
++    } else if (k < 960u && !sub) {                    /* CALL a block in the last pages, which RETs */
++        const u32 at = s_sub;
++        put_word(at | 2u);
++        u32* const save = cur; cur = &s_sub;
++        for (u32 i = rnd() % 12u; i; i--) gen_op(1);
++        put_word(0x00020000u);
++        cur = save;
++    } else if (k < 975u && !sub) {                    /* a flip word, of either kind */
++        put_word((rnd() % 4u ? 0xFEAD0100u : 0xFEAD0000u) | (rnd() & 1u));
++    } else if (k < 982u && !sub) {                    /* a park: patched when the walker stands on it */
++        if (n_parks < 4096u) { s_parks[n_parks++] = *cur; put_word(0x20000000u | *cur); }
++    } else if (s_garbage) {                           /* not a command: bad type, or reserved bits in a header */
++        if (rnd() & 1u) { u32 w = 0x60000000u + (rnd() << 29) + (rnd() & 0x1FFFFFFCu);
++                          if ((w & 0xFFFF0000u) == 0xFEAD0000u) w ^= 0x00010000u;
++                          put_word(w | (rnd() & 3u ? 0u : 3u)); }
++        else put_run(type, 0u, 0x0200u + (rnd() & 0x1BFCu), count % 6u), vm_write32(io_ea(*cur - 4u - (count % 6u) * 4u),
++                 vm_read32(io_ea(*cur - 4u - (count % 6u) * 4u)) | 0x00010000u);
++    } else put_run(0u, 0u, 0x0300u, 1u);
++}
++
++static void state_digest(void)
++{
++    d_mix(s_fifo_getoff); d_mix(s_fifo_calloff); d_mix(g_rsx_last_reference); d_mix(s_last_ring_off);
++    d_mix(vm_read32(GCM_CONTROL_GUEST_ADDR + 4)); d_mix(vm_read32(GCM_CONTROL_GUEST_ADDR + 8));
++    d_mix(s_frame_bytes); d_mix(s_walk_bytes); d_mix(s_sema_offset); d_mix(s_tr_i); d_mix(s_park_off);
++    for (u32 k = 0; k < GCM_TRACE_N; k++) { d_mix(s_tr_off[k]); d_mix(s_tr_w[k]); }
++    for (u32 k = 0; k < 512u; k++) d_mix(s_cmd_pages[k]);
++    d_mix(s_cmd_page_last); d_mix(s_bw.active); d_mix(s_bw.rewritten);
++    if (s_log) { const u32 r[8] = { 0xD1, s_fifo_getoff, s_fifo_calloff, s_last_ring_off, s_tr_i, s_frame_bytes,
++                                    (u32)s_walk_bytes, s_park_off }; fwrite(r, sizeof r, 1, s_log); }
++}
++static u64 n_passes, n_patched, n_drains, n_shut;
++static void drain(u32 put)
++{
++    /* The engine goes away for a drain now and then, and comes back. */
++    n_drains++;
++    if (n_drains % 53u == 17u) { eng_shutdown(); n_shut++; }
++    else if (!g.ready) eng_init();
++    vm_write32(GCM_CONTROL_GUEST_ADDR + 0, put);
++    for (int pass = 0; pass < 20000 && s_fifo_getoff != put; pass++) {
++        const u32 before = s_fifo_getoff;
++        cellGcm_rsx_process_fifo();
++        n_passes++;
++        state_digest(); dsp_digest();
++        if (s_fifo_getoff == before)
++            for (u32 k = 0; k < n_parks; k++) if (s_parks[k] == before) {   /* the title links on */
++                /* ... by a JUMP, or by writing commands over the park */
++                vm_write32(io_ea(before), (n_patched & 1u) ? 0u : (0x20000000u | (before + 4u))); n_patched++; break; }
++    }
++    for (int k = 0; k < 8192 && !gcm_refq_empty(&s_refq); k++) {
++        gcm_ref_publish_one();
++        d_mix(vm_read32(GCM_CONTROL_GUEST_ADDR + 8));
++    }
++    for (u32 i = 0; i < CELL_GCM_MAX_REPORT_COUNT; i++) d_mix(s_report_data[i].value);
++    for (u32 o = 0; o < 0x1000u; o += 4u) d_mix(vm_read32(GCM_LABEL_GUEST_BASE + o));
++}
++
++int main(void)
++{
++    setvbuf(stdout, NULL, _IONBF, 0);
++    { const char* e = getenv("FW_GARBAGE"); if (e && *e == '0') s_garbage = 0; }
++    { const char* e = getenv("FW_HOLE"); if (e && *e == '0') s_hole = 0; }
++    { const char* e = getenv("FW_LOG"); if (e) { s_log = fopen(e, "wb"); if (s_log) setvbuf(s_log, NULL, _IOFBF, 1 << 20); } }
++    u32 n_rounds = 160u;
++    { const char* e = getenv("FW_ROUNDS"); if (e) n_rounds = (u32)atoi(e); }
++    /* All 4 GB, untouched pages costing nothing: the 2D engine's subchannels
++     * get random words here and write where those say. */
++    vm_base = (uint8_t*)mmap(NULL, 0x100010000ull, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (vm_base == (uint8_t*)MAP_FAILED) { puts("FAIL: guest VM alloc"); return 2; }
++    ppu_vm_size = 0xFFFFFFFFu;
++
++    u32 ctx_out = host_alloc(4, 4);
++    (void)cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
++    eng_init();
++    /* IO pages out of order in guest memory: 1 <-> 2 and 4 <-> 5. */
++    { u16 t = s_ea_address_table[1]; s_ea_address_table[1] = s_ea_address_table[2]; s_ea_address_table[2] = t;
++      t = s_ea_address_table[4]; s_ea_address_table[4] = s_ea_address_table[5]; s_ea_address_table[5] = t; }
++    for (u32 p = 0; p < 8u; p++) s_map[p] = s_ea_address_table[p];
++
++    /* FW_WARM=1: every method from 0x0200 to 0x17FC written once first, so
++     * the plain stores among them are in the dispatcher's table from the
++     * start (RSX_EMPTY_DRAW_LOG prints only the first pairs it meets). */
++    if (getenv("FW_WARM")) {
++        u32 w_io = 0x00500000u; s_fifo_getoff = w_io; cur = &w_io;
++        for (u32 m = 0x0200u; m < 0x1800u; m += 4u) put_run(0u, 0u, m, 1u);
++        drain(w_io);
++    }
++    static u32 bounds[1 << 16];
++    for (u32 round = 0; round < n_rounds; round++) {
++        /* The main stream starts somewhere in the first two pages and runs
++         * for up to ~3.5 MB; CALLed blocks go to pages 6 and 7. Half the
++         * rounds start within a few words of a page line. */
++        u32 w_io = (round & 1u) ? 0x00100000u - (rnd() % 64u) * 4u : (round & 3u) * 0x40000u + 0x1000u;
++        s_fifo_getoff = w_io; s_fifo_calloff = 0; n_parks = 0;
++        s_sub = 0x00600000u + (rnd() & 0xFFCu);
++        cur = &w_io;
++        const u32 limit = w_io + 0x00080000u + (rnd() % 0x002C0000u & ~3u);
++        u32 nb = 0;
++        while (w_io < limit && s_sub < 0x007E0000u) {
++            if (nb < (1u << 16) && rnd() % 400u == 0u) bounds[nb++] = w_io;
++            gen_op(0);
++        }
++        /* One round in eight walks with a page of the stream unmapped. */
++        const u32 hole = (s_fifo_getoff >> 20) + 1u;
++        if ((round & 7u) == 5u && s_hole) s_ea_address_table[hole] = 0xFFFF;
++        for (u32 b = 0; b < nb; b++) drain(bounds[b]);
++        drain(w_io);
++        s_ea_address_table[hole] = s_map[hole];
++        /* A park may still stand at the end (walker resynced past it or
++         * never reached it): harmless, the next round starts elsewhere. */
++    }
++    /* The word budget: a loop of 2,039 headers closed by a JUMP, put somewhere
++     * the walk never reaches. Each pass burns the whole budget and stops on
++     * whatever header that leaves it on; the fourth follows the write head. */
++    { u32 w_io = 0x00300000u - 0x800u;                 /* across the page 2 / page 3 line */
++      const u32 start = w_io;
++      s_fifo_getoff = w_io; s_fifo_calloff = 0; cur = &w_io;
++      for (u32 i = 0; i < 2039u; i++) put_run((i % 7u == 0u) ? 2u : 0u, 0u, 0x0200u + (rnd() & 0x0FFCu), i % 5u);
++      put_word(0x20000000u | start);
++      vm_write32(GCM_CONTROL_GUEST_ADDR + 0, 0x00500010u);
++      for (int pass = 0; pass < 6; pass++) { cellGcm_rsx_process_fifo(); n_passes++; state_digest(); dsp_digest(); } }
++
++    if (s_log) fclose(s_log);
++    u64 n_seen = 0, n_plain = 0;
++    for (u32 i = 0; i < RSX_DSP_NUM_REGS; i++) n_seen += g.rsx.seen[i];
++    printf("digest %016llx: %llu headers and %llu data words written, %llu passes, %llu parks patched; "
++           "%llu sink calls (%llu with st_dirty neither 0 nor all), %llu engine shutdowns, "
++           "rsx_process_method %llu, user commands %llu\n",
++           (unsigned long long)d_h, (unsigned long long)n_hdrs, (unsigned long long)n_words,
++           (unsigned long long)n_passes, (unsigned long long)n_patched, (unsigned long long)n_sink,
++           (unsigned long long)n_dirty_seen, (unsigned long long)n_shut,
++           (unsigned long long)n_proc, (unsigned long long)n_user);
++    /* (stderr: these lines differ between the runs by design) */
++    (void)n_seen; (void)n_plain;
++    fprintf(stderr, "engine entry words %llu (%llu burst calls); GCM_FAST_WORDS branch or loop: %llu runs, %llu words; "
++                    "GCM_FAST_WALK loop: %llu headers in %llu runs of it\n",
++            (unsigned long long)n_eng, (unsigned long long)n_burst_calls, s_fw_runs, s_fw_words, s_fk_headers, s_fk_runs);
++#ifdef DST_STATS
++    fprintf(stderr, "GCM_DIRECT_STORE: %llu words stored by the loop, %llu passed on, verify %llu checked %llu mismatches\n",
++            s_dst_direct, s_dst_called, s_dst_checked, s_dst_bad);
++    if (s_dst_bad) return 3;
++#endif
++    return 0;
++}
 diff --git a/libs/video/tests/test_gcm_fast_walk.c b/libs/video/tests/test_gcm_fast_walk.c
 new file mode 100644
 index 00000000..d8d47587
@@ -40877,10 +41532,10 @@ index 00000000..d8d47587
 +}
 diff --git a/libs/video/tests/test_gcm_fast_words.c b/libs/video/tests/test_gcm_fast_words.c
 new file mode 100644
-index 00000000..af96a536
+index 00000000..b49d64f9
 --- /dev/null
 +++ b/libs/video/tests/test_gcm_fast_words.c
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,205 @@
 +/* GCM_FAST_WORDS: the FIFO walker must hand the draw engine exactly the same
 + * method words in the same order, and do everything else it does (reference
 + * fences, GET_REPORT, the semaphore methods, rsx_process_method for the few
@@ -40928,6 +41583,7 @@ index 00000000..af96a536
 +PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 +u32 g_rsx_last_reference;
 +void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
++int (*g_spu_put_order_hook)(uint32_t ea, uint32_t size, const uint8_t* src, uint32_t* offs, int max);
 +void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
 +void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }
 +
