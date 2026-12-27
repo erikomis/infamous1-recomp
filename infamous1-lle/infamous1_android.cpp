@@ -989,6 +989,7 @@ void infamous1_android_setup(int* argc, char*** argv)
     set_default("VK_VB_BASE_ALIGN", "960");
     set_default("VK_FB_LAST", "1");
     set_default("VK_IMG_POOL", "1");
+    set_default("VK_AB_FRAME", "1");
     /*  - RSX draw-engine CPU savers:
      *    PS3RECOMP_ENG_SAME_DRAW=1 reuses derived state/pipeline/texture
      *    blocks across consecutive draws when st_dirty is clean (verified
