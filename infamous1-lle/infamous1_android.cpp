@@ -952,6 +952,18 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    Walking route, interleaved pairs: 20.3 / 20.5 fps against 18.1 /
      *    19.8 (i771/i772 vs b771/b772). VK_IB_FIRSTINDEX=0 in env.txt = off. */
     set_default("VK_IB_FIRSTINDEX", "1");
+    /*  - Edge geometry native host kernels (26 merged skinning pieces, 1.4-2.1x
+     *    faster, 0 mismatches over 300k skinning + 500k triangle calls). */
+    set_default("INFAMOUS1_EDGE_NATIVE", "all");
+    /*  - RSX CPU reductions from inFAMOUS 2: lazy vertex refs on index-cache
+     *    hits (exact), 8x sparse vertex/index cache hashing, and texture
+     *    write-generation tracking (exact). */
+    set_default("PS3RECOMP_ENG_LAZY_REFS", "1");
+    set_default("PS3RECOMP_ENG_VC_SPARSE", "1");
+    set_default("PS3RECOMP_ENG_TEX_WGEN", "1");
+    /*  - Drift-free 30 fps frame pacer to prevent menus/light areas from
+     *    pre-heating the SoC above 30 fps (PS3_FPS_CAP=0 in env.txt = off). */
+    set_default("PS3_FPS_CAP", "30");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
