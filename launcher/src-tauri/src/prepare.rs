@@ -395,6 +395,9 @@ pub struct Tracker {
     pub failed_messages: Vec<String>,
     /// ERROR lines' text, the last one last.
     pub errors: Vec<String>,
+    /// A step did work (PROGRESS), not counting finish, which rewrites
+    /// install.json on every run: false when the build was already current.
+    pub built: bool,
 }
 
 impl Tracker {
@@ -418,6 +421,9 @@ impl Tracker {
                 }
             }
             "PROGRESS" => {
+                if at(0) != "finish" && self.steps.iter().any(|s| s.id == at(0)) {
+                    self.built = true;
+                }
                 if let Some(s) = self.step(at(0)) {
                     if s.state == StepState::Pending {
                         s.state = StepState::Running;
@@ -850,7 +856,8 @@ pub fn run_prepare(game: Option<&Path>) -> Exit {
         rep.fail(&format!("The game is built, but the launcher's settings couldn't be written: {e}"));
         return Exit::Failed;
     }
-    let l = rep.force(1.0, "Ready to play");
+    // RecompLauncher's word for a setup step that found nothing to do
+    let l = rep.force(1.0, if steps.built { "Ready to play" } else { "Already built" });
     say(&l);
     Exit::Ok
 }
@@ -992,12 +999,14 @@ mod tests {
             (Some(x), Some(y)) => (x - y).abs() < 1e-6,
             _ => a == b,
         };
-        // the file RecompLauncher edits is launcher.json in the data folder
+        // the file RecompLauncher edits is launcher.json in the data folder:
+        // its {data}, which data_root is when it passes RECOMPLAUNCHER_DATA
         let file = profile["config"][0]["file"][0]["path"].as_str().unwrap();
-        assert_eq!(file, "{home}/Library/Application Support/infamous1-recomp/launcher.json");
-        // the same file the launcher keeps its settings in (macOS: the
-        // profile is a Mac one; elsewhere data_root is ~/.local/share or
-        // %LOCALAPPDATA%)
+        assert_eq!(file, "{data}/launcher.json");
+        assert_eq!(settings_path(), data_root().join("launcher.json"));
+        // without it (as in these tests), the system's per-user folder
+        // (macOS: the profile is a Mac one; elsewhere data_root is
+        // ~/.local/share or %LOCALAPPDATA%)
         if cfg!(target_os = "macos") {
             assert!(settings_path().ends_with("Library/Application Support/infamous1-recomp/launcher.json"));
         } else {
@@ -1126,6 +1135,7 @@ mod tests {
         assert!((steps.fraction(1e9) - 1.0).abs() < 1e-9);
         assert!((overall(1.0) - REBUILD_TO).abs() < 1e-9 && overall(0.0) == REBUILD_FROM);
         assert!(steps.failed_checks.is_empty() && steps.errors.is_empty());
+        assert!(steps.built);
 
         // the compile's own count moves the bar: halfway through it is past
         // the share of every step before
@@ -1144,17 +1154,25 @@ mod tests {
             s3.feed(l, 0.0);
         }
         assert!((s3.fraction(0.0) - 33.0 / 83.0).abs() < 1e-9);
+        assert!(!s3.built);
         // a failure keeps the step it stopped at, its message and the checks
         s3.feed("PROGRESS compile 3/3 Compile", 0.0);
         s3.feed("ERROR compile cmake --build failed (1)", 1.0);
         assert_eq!(s3.stage(), Some("compile"));
         assert_eq!(s3.errors, ["cmake --build failed (1)"]);
+        assert!(s3.built);
         let mut s4 = Tracker::default();
         for l in ["CHECK fail rap no licence given (--rap file.rap)", "CHECK warn disk 9 GB free", "ERROR checks 1 prerequisite(s) missing"] {
             s4.feed(l, 0.0);
         }
         assert_eq!(s4.failed_checks, ["rap"]);
         assert_eq!(s4.failed_messages, ["no licence given (--rap file.rap)"]);
+        // everything up to date: only finish runs, the build was current
+        let mut s6 = Tracker::default();
+        for l in ["PLAN 1/2 compile up-to-date C", "PLAN 2/2 finish run F", "STEP-SKIP compile 1/2 up to date", "PROGRESS finish 2/2 F", "STEP-DONE finish 2/2 0"] {
+            s6.feed(l, 0.0);
+        }
+        assert!(!s6.built);
         // lines that only look like steps change nothing
         let mut s5 = Tracker::default();
         for l in ["LOG PLAN 1/1 ppu run x", "progress 0.5 ppu", "  PROGRESS ppu 1/1 x", "PLAN"] {

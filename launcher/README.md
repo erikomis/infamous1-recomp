@@ -43,7 +43,7 @@ lado do `.app`:
   `ids`), com a licença (`.rap`) no `exdata` ou ao lado da pasta. O disco
   (BCUS98119) é recusado com uma mensagem própria.
 - **Preparação** (`prepare`): `infamous1-recomp.app/Contents/MacOS/infamous1-launcher
-  --prepare --game <cópia>`, com limite de 2 horas. Roda sem janela e faz o
+  --prepare --game=<cópia>`. Roda sem janela e faz o
   que a tela Instalar faz: confere a cópia (só leitura: `PARAM.SFO` com
   TITLE_ID NPUA80480 e `USRDIR/EBOOT.BIN`), acha a licença como a tela
   (`search_licence`; senão a que está nas configurações), guarda as duas no
@@ -56,9 +56,12 @@ lado do `.app`:
   o tempo movendo um passo longo) e a saída do `rebuild.py` como linhas
   normais, também em `<data>/logs/install.log`. Sai com 0 só quando o jogo
   está compilado, e então aponta a pasta de instalação das configurações para
-  ele. Um por vez (`<data>/prepare.lock`). Rodar de novo atualiza a
-  instalação e continua uma que parou.
-- **Jogar** (`start`): `--play --game <cópia>`. Com `RECOMPLAUNCHER=1`
+  ele; a última linha é `progress 1.000 Already built` quando nenhum passo
+  precisou rodar. Um por vez (`<data>/prepare.lock`). Rodar de novo atualiza a
+  instalação e continua uma que parou. O `done` do perfil é
+  `{data}/install/install.json`.
+- **Jogar** (`start`): `--play` (o jogo compilado não precisa mais da
+  cópia; `--game <cópia>` continua aceito). Com `RECOMPLAUNCHER=1`
   (o RecompLauncher define) a janela não abre: a cópia é guardada, o Jogar
   da janela roda (configurações, backup dos saves, `logs/game.log`,
   `run_sh_command`) e o processo do launcher vira o do `run.sh` (`exec`), que
@@ -74,6 +77,13 @@ lado do `.app`:
   ao ser lido).
 - **Saves e logs**: `<data>/gamedata/dev_hdd0/home/00000001/savedata` e o
   `input.toml`; a pasta de logs é `<data>/logs` (`game.log`, `install.log`).
+- **`<data>` sob o RecompLauncher** é a pasta de dados que ele dá ao jogo
+  (`{data}`, `RECOMPLAUNCHER_DATA`): as configurações, o build, os saves, o
+  cache de shaders e os logs ficam todos ali, dentro da pasta do jogo, e o
+  Jogar passa esses lugares ao `run.sh` (`PS3_GAMEDATA_ROOT`,
+  `PS3_OVERLAY_INI`, `PS3_SHADER_CACHE`, `PS3_MODS_DIR`, `PS3_INPUT_MAP`).
+  Sem essa variável, `<data>` é `~/Library/Application Support/infamous1-recomp`,
+  como sempre.
 
 Códigos de saída do `--prepare` e do `--play` sob o RecompLauncher
 (`prepare.rs`, `Exit`; o `exit_codes` do perfil diz cada um ao jogador,
@@ -111,8 +121,10 @@ e que o `scripts/check_bundle.py` passa, e escreve
 `infamous1-recomp-<versão>-macos-arm64.zip` (o `.app` e o
 `recomplauncher.json` no topo) em `launcher/release/`. Não envia nada.
 Publicar uma release com esse zip e pôr o jogo na lista do recomplauncher.com
-são passos manuais à parte; o badge do README aponta para o recomplauncher.com
-até lá.
+são passos manuais à parte. O jogo já está na lista
+(`https://recomplauncher.com/game/infamous1-recomp`, para onde o badge do
+README aponta). O workflow `launcher.yml` faz o mesmo zip
+(`infamous1-recomp-<versão>-macos-arm64.zip`) nas releases por tag.
 
 ## Desenvolvimento
 

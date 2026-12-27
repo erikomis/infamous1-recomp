@@ -16,18 +16,19 @@
   ],
   "start": {
     "program": ["infamous1-recomp.app/Contents/MacOS/infamous1-launcher"],
-    "args": ["--play", "--game", "{input:game}"]
+    "args": ["--play"]
   },
   "prepare": {
     "program": ["infamous1-recomp.app/Contents/MacOS/infamous1-launcher"],
-    "args": ["--prepare", "--game", "{input:game}"],
+    "args": ["--prepare", "--game={input:game}"],
+    "done": ["{data}/install/install.json"],
     "label": "Building the game for your Mac from your copy (the first time takes about 10 minutes and about 5 GB; macOS may ask once to install Apple's Command Line Tools)"
   },
   "config": [
     {
       "id": "main",
       "format": "json",
-      "file": [{ "path": "{home}/Library/Application Support/infamous1-recomp/launcher.json" }]
+      "file": [{ "path": "{data}/launcher.json" }]
     }
   ],
   "groups": [{ "id": "Display" }, { "id": "Picture" }, { "id": "Game and sound" }],
@@ -223,18 +224,18 @@
     }
   ],
   "saves": [
-    "{home}/Library/Application Support/infamous1-recomp/gamedata/dev_hdd0/home/00000001/savedata",
-    "{home}/Library/Application Support/infamous1-recomp/input.toml"
+    "{data}/gamedata/dev_hdd0/home/00000001/savedata",
+    "{data}/input.toml"
   ],
   "folders": {
-    "saves": [{ "path": "{home}/Library/Application Support/infamous1-recomp/gamedata/dev_hdd0/home/00000001/savedata" }],
-    "logs": [{ "path": "{home}/Library/Application Support/infamous1-recomp/logs" }],
-    "data": [{ "path": "{home}/Library/Application Support/infamous1-recomp" }]
+    "saves": [{ "path": "{data}/gamedata/dev_hdd0/home/00000001/savedata" }],
+    "logs": [{ "path": "{data}/logs" }],
+    "data": [{ "path": "{data}" }]
   },
   "actions": [
     { "id": "saves", "label": "Saves", "help": "Your inFAMOUS save slots, as the game writes them (BCUS98119_INFAMOUS_...).", "open": "saves" },
     { "id": "logs", "label": "Logs", "help": "game.log (the last session) and install.log (the last setup).", "open": "logs" },
-    { "id": "shaders", "label": "Shader cache", "help": "Shaders the game has built, so later sessions don't stutter. Clearing only helps if the picture looks wrong after an update.", "clear": "data/shader-cache" }
+    { "id": "shaders", "label": "Shader cache", "help": "Shaders the game has built, so later sessions don't stutter. Clearing only helps if the picture looks wrong after an update.", "clear": "data/cache/shader-cache" }
   ],
   "exit_codes": {
     "0": "ok",
@@ -246,5 +247,9 @@
     "45": "The game isn't built yet. Set it up again on the game's page (the first time takes about 10 minutes).",
     "46": "The inFAMOUS launcher couldn't start it. Open the launcher itself to see why.",
     "47": "Your licence for the game (its .rap file) wasn't found. RPCS3 keeps it in dev_hdd0/home/<user>/exdata once the game is installed there; or put the .rap next to the game's folder. Then set the game up again."
+  },
+  "system": {
+    "macos": { "minimum": { "cpu": "An Apple Silicon Mac" } },
+    "notes": "Tested on an M4 Pro, macOS 27."
   }
 }

@@ -114,7 +114,7 @@ In inFAMOUS 2 this took the New Marais walk from 12 to 15 fps and from 21 to 28 
 - [ ] Install/rebuild wizard (see Rebuild).
 - [ ] Self-update with its own endpoint and key; the inFAMOUS 2 ones are not active.
 - [ ] A signed release `.dmg`.
-- [ ] RecompLauncher: the profile (`recomplauncher.json`), the launcher's headless `--prepare` and `--play`, and `scripts/package-recomplauncher.sh` are in (2026-11-12); a release with that zip attached, a full prepare on a clean Mac, and the listing on recomplauncher.com are still to do (launcher README, "RecompLauncher").
+- [ ] RecompLauncher: the profile (`recomplauncher.json`), the launcher's headless `--prepare` and `--play`, and `scripts/package-recomplauncher.sh` are in (2026-11-12), and the game is listed on recomplauncher.com (`infamous1-recomp`). v0.1.2 shipped that zip, v0.1.3 did not: the release workflow now builds it, and under RecompLauncher the settings, the build, saves and logs go in its `{data}` folder (2026-12-23). Still to do: a release with that zip, and a full prepare on a clean Mac through RecompLauncher (launcher README, "RecompLauncher").
 
 ### Other platforms
 

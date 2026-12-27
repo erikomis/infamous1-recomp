@@ -34,6 +34,7 @@ on:
       - 'tools/setup_toolkit.sh'
       - 'LICENSE'
       - 'CREDITS.md'
+      - 'recomplauncher.json'
       - '.github/workflows/launcher.yml'
   pull_request:
     paths:
@@ -44,6 +45,7 @@ on:
       - 'tools/setup_toolkit.sh'
       - 'LICENSE'
       - 'CREDITS.md'
+      - 'recomplauncher.json'
       - '.github/workflows/launcher.yml'
   workflow_dispatch:
 
@@ -261,9 +263,15 @@ jobs:
             cp "$f" "$OUT/"
           done
           v=$(python -c "import json,os; f='launcher/stage/version.conf.json'; print(json.load(open(f if os.path.exists(f) else 'launcher/src-tauri/tauri.conf.json'))['version'])")
+          # the zip RecompLauncher installs, as scripts/package-recomplauncher.sh
+          # makes it: the .app and recomplauncher.json at its top
           for app in "$b"/macos/*.app; do
             n=$(basename "$app" .app)
-            ditto -c -k --sequesterRsrc --keepParent "$app" "$OUT/${n}_${v}_aarch64.app.zip"
+            z=$(mktemp -d)
+            ditto "$app" "$z/$n.app"
+            cp recomplauncher.json "$z/recomplauncher.json"
+            ditto -c -k --norsrc --noextattr "$z" "$OUT/${n}-${v}-macos-arm64.zip"
+            rm -rf "$z"
           done
           # the updater bundle and its signature (only with the updater key)
           for tgz in "$b"/macos/*.app.tar.gz; do
@@ -329,7 +337,7 @@ jobs:
           Launcher $TAG for macOS (Apple Silicon). It ships no game files: it
           rebuilds the game from your own copy of inFAMOUS (NPUA80480) on your Mac.
 
-          - The \`.dmg\` (or the \`.app.zip\`). The game runs on macOS only.
+          - The \`.dmg\` (or the \`-macos-arm64.zip\`, which RecompLauncher installs). The game runs on macOS only.
 
           Checksums: \`SHA256SUMS-macos-arm64.txt\`.
 

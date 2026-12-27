@@ -256,9 +256,20 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The game's data folder RecompLauncher passes (`{data}` in
+/// recomplauncher.json, RECOMPLAUNCHER_DATA): set only when it started us.
+fn recomplauncher_data() -> Option<PathBuf> {
+    std::env::var_os("RECOMPLAUNCHER_DATA").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 /// Where the port keeps its data on each system (the same folder run.sh uses
-/// for saves: <data>/gamedata).
+/// for saves: <data>/gamedata). Under RecompLauncher, its data folder for the
+/// game, so the launcher's settings, the build, saves and logs all go there
+/// (launch_env passes the places run.sh would otherwise pick itself).
 fn data_root() -> PathBuf {
+    if let Some(d) = recomplauncher_data() {
+        return d;
+    }
     if cfg!(target_os = "macos") {
         home().join("Library/Application Support/infamous1-recomp")
     } else if cfg!(windows) {
@@ -871,6 +882,20 @@ fn launch_env(s: &Settings, inst: &InstallInfo, input: &InputEnv) -> Vec<(String
     // written one by one from the game's threads (288 MB in a 2 h session).
     // Debug mode (report::DEBUG_ENV) and the extra variables can turn it on.
     set("PS3_VERBOSE", "0".into());
+    // Under RecompLauncher everything stays in its data folder (data_root):
+    // run.sh's own defaults are the system's per-user folder, so the places
+    // are passed. Without it nothing here is set and run.sh decides as before.
+    if recomplauncher_data().is_some() {
+        let d = data_root();
+        let p = |q: PathBuf| q.to_string_lossy().into_owned();
+        set("PS3_GAMEDATA_ROOT", p(d.join("gamedata")));
+        set("PS3_OVERLAY_INI", p(d.join("overlay.ini")));
+        set("PS3_SHADER_CACHE", p(shader_cache_default()));
+        set("PS3_MODS_DIR", p(mods_dir()));
+        if input.path.is_none() {
+            set("PS3_INPUT_MAP", String::new()); // none in the data folder: the defaults
+        }
+    }
     env.extend(parse_env_lines(&s.extra_env));
     env
 }
@@ -2469,7 +2494,18 @@ fn shader_cache_dir(extra_env: &str) -> Option<PathBuf> {
     match parse_env_lines(extra_env).into_iter().find(|(k, _)| k == "PS3_SHADER_CACHE") {
         Some((_, v)) if v.is_empty() || v == "0" => None,
         Some((_, v)) => Some(PathBuf::from(v)),
-        None => Some(data_root().join("shader-cache")),
+        None => Some(shader_cache_default()),
+    }
+}
+
+/// Where the shader cache goes when the variables don't say: under
+/// RecompLauncher its `{data}/cache` (backups and cloud saves leave `cache`
+/// folders out), else `<data>/shader-cache` as run.sh has always used.
+fn shader_cache_default() -> PathBuf {
+    if recomplauncher_data().is_some() {
+        data_root().join("cache").join("shader-cache")
+    } else {
+        data_root().join("shader-cache")
     }
 }
 
