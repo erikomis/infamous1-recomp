@@ -68,6 +68,9 @@ Original diffs in `infamous1-lle/patches/upstream-prs/`.
   Belen Masia, Fernando Navarro, Diego Gutierrez; MIT): the `PS3_AA=smaa`
   anti-aliasing, its shader and lookup textures in the toolkit's
   `third_party/smaa`.
+- [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) (the ZeroFG authors; used under
+  Apache-2.0, dual-licensed with GPL-2.0-or-later): the optional `PS3_FRAMEGEN`
+  frame generation on Android/Vulkan, in the toolkit's `third_party/zerofg`.
 
 ## Game
 
