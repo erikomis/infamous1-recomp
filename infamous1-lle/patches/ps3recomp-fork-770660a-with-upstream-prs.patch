@@ -39214,10 +39214,10 @@ index 1f919ab3..30529c3e 100644
   * the shared register-file draw engine (rsx_draw_engine.h) is the default
 diff --git a/libs/video/rsx_wtrack.h b/libs/video/rsx_wtrack.h
 new file mode 100644
-index 00000000..c914dc67
+index 00000000..502a0b15
 --- /dev/null
 +++ b/libs/video/rsx_wtrack.h
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,316 @@
 +/*
 + * ps3recomp - guest write tracking for the RSX thread's content hashes
 + * (PS3RECOMP_ENG_WTRACK, default off).
@@ -39414,6 +39414,14 @@ index 00000000..c914dc67
 +    if (mode <= 0 || !vm_base) return 0;
 +    const long hp = sysconf(_SC_PAGESIZE);
 +    uint32_t shift = 12; while (((long)1 << shift) < hp) shift++;
++    /* PS3RECOMP_ENG_WTRACK_SHIFT=16: track and protect aligned 64 KB blocks
++     * instead of host pages, so an mprotect never splits a contiguous-PTE or
++     * large-folio mapping (the inFAMOUS 2 tracker, at 4 KB, made the PPU/SPU
++     * threads ~10% slower while it armed pages). Coarser = more false
++     * sharing with written data, which the backoff absorbs. 12..21. */
++    { const char* g = getenv("PS3RECOMP_ENG_WTRACK_SHIFT");
++      const int k = g ? atoi(g) : 0;
++      if (k >= 12 && k <= 21 && (uint32_t)k > shift) shift = (uint32_t)k; }
 +    s_wt.base = vm_base; s_wt.size = 0x100000000ull; s_wt.shift = shift;   /* the 4 GB window; spans the RSX reads are inside the arena */
 +    const uint64_t pages = s_wt.size >> shift;
 +    s_wt.fault_frame = (uint32_t*)wt_map(pages * 4u);
@@ -39429,7 +39437,7 @@ index 00000000..c914dc67
 +    __atomic_store_n(&s_wt.state, st, __ATOMIC_RELEASE);
 +    ps3_vm_mprotect_hook = wt_vm_mprotect;
 +    ps3_wtrack_pin_hook = wt_pin;
-+    fprintf(stderr, "[wtrack] guest write tracking on (mode %d, %u-byte pages)\n", s_wt.mode, 1u << shift);
++    fprintf(stderr, "[wtrack] guest write tracking on (mode %d, %u-byte blocks, host page %ld)\n", s_wt.mode, 1u << shift, hp);
 +    return s_wt.mode;
 +}
 +
