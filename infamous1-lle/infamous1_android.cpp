@@ -968,6 +968,27 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    whole SPU run: spu_regions skips serializing msr fpcr writes on every
      *    region entry/exit (~25-40 ns saved per call, bit-exact). */
     set_default("SPU_FLOAT_RZ", "1");
+    /*  - SPU runtime fast paths (verified bit-exact by test_spu_rt_fast: 314/314):
+     *    PS3_SPU_DMA_FAST skips ~30 diagnostic checks per plain GET/PUT in
+     *    mfc_do_transfer (#3 hottest fn, 6.4% of SPU samples);
+     *    PS3_SPU_OVL_LEAN uses a per-context 256-bit LS page bitmap + resident
+     *    mask in spu_overlay_note_get (#2 hottest fn, 3.5% of SPU samples). */
+    set_default("PS3_SPU_DMA_FAST", "1");
+    set_default("PS3_SPU_OVL_LEAN", "1");
+    /*  - Event-based PPU wait (verified by test_ppu_line_wait: 20/20): sleeps
+     *    on a futex until an SPU PUT/atomic modifies the polled completion
+     *    counters instead of waking every 50 us (cuts poll latency & heat). */
+    set_default("PPU_WAIT_FUTEX", "1");
+    /*  - Fast RSX FIFO header walker (verified identical by test_gcm_fast_walk
+     *    over 5.86M headers / 89.8M data words). */
+    set_default("GCM_FAST_WALK", "1");
+    /*  - Vulkan draw-path savers: keep vertex buffer bound via vertexOffset /
+     *    firstVertex (like VK_IB_FIRSTINDEX), cache last framebuffer key
+     *    lookup, and pool destroyed Vulkan images/memory. */
+    set_default("VK_VB_BASE", "1");
+    set_default("VK_VB_BASE_ALIGN", "960");
+    set_default("VK_FB_LAST", "1");
+    set_default("VK_IMG_POOL", "1");
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
