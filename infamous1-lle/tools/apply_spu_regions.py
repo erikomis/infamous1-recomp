@@ -24,13 +24,15 @@ the lifted code: rebuild.py passes the instructions it lifts with
 NATIVE: region functions that host code stands in for (spu_hle_cull.h, the
 visibility job's tree walk and box unpack; spu_hle_edge.h, the Edge geometry
 job's triangle loop; spu_hle_edge_skin.h, the same job's skinning, whose host
-functions the toolkit makes: MERGE below). The region keeps its body under
+functions the toolkit makes: MERGE below; spu_hle_edge_codec.h, the same job's
+vertex attribute decoders and encoders, merged the same way: MERGE_COND). The region keeps its body under
 the name <region>_lifted and the region's own name becomes a call of the host
 function, which gets the region as its fallback; the host code is #included
 into the module's spu_regions.c, so it is built with the regions' flags and
 no CMakeLists changes. Every caller, the other regions and the hook alike,
 reaches the host code, which does nothing but call the region unless
-its knob (INFAMOUS1_CULL_HLE, INFAMOUS1_EDGE_HLE, INFAMOUS1_EDGE_NATIVE) is set. Guarded by the sha1 of the module's bytes: any
+its knob (INFAMOUS1_CULL_HLE, INFAMOUS1_EDGE_HLE, INFAMOUS1_EDGE_NATIVE,
+INFAMOUS1_NATIVE_EDGE) is set. Guarded by the sha1 of the module's bytes: any
 other image keeps its regions as they are. A full run does this step last;
 --native-only does just this step on the spu_regions.c that are there (no
 toolkit needed). Idempotent. --no-native leaves it out.
@@ -39,6 +41,10 @@ MERGE: threaded code (pieces that jump to each other through a register) that th
 function a root, spu_regions.py --merge: <module>_region_<root>_merged, next to the regions, which come out as
 without it. Only a NATIVE wrapper calls a merged function. A toolkit without --merge: the regions alone, and the
 NATIVE part that needs the merged functions is left out with a note.
+
+MERGE_COND: more groups of the same kind whose pieces leave through `binz $rc, $rt` (a conditional return through a
+register), which only a toolkit with MERGE_COND_LEAVE in spu_regions.py compiles; with an older toolkit they are
+left out, and so is the NATIVE codec part (tools/edge_codec/README.md).
 
 --only NAME (a substring of a job module's name): just that module, e.g. after a change to NATIVE or MERGE.
 """
@@ -79,7 +85,19 @@ NATIVE = {
             "include": "../../spu_hle_edge_skin.h",
             "funcs": {0xDC40: "inf1_spu_edge_skin_dc40", 0xDC60: "inf1_spu_edge_skin_dc60", 0xDC78: "inf1_spu_edge_skin_dc78"},
             "needs": "_region_{addr:05X}_merged(spu_context* ctx, uint8_t* ls, uint32_t csr)\n{{",   # per function
-        },),
+        }, {
+            # the vertex attribute codecs, by the toolkit's merged functions (MERGE_COND); INFAMOUS1_NATIVE_EDGE
+            "code": ((0x62B8, 0x6330, "db92e031e34c1ccf7f9bda2928fc2c31df3b8146"),     # the compression stubs
+                     (0x9AC0, 0xA1C0, "c01853cede3eeb7efa84603f56bedbbd1a5f2f2f"),     # decompression
+                     (0xAE00, 0xBB80, "83e6e8e56b9971652385354b0ea3b7ac7245b40f"),     # compression
+                     (0x10640, 0x106C0, "2bb1727ac9a59d6693bfcbd74bee4d024d1d0857")),  # the format table, shift and mask tables
+            "include": "../../spu_hle_edge_codec.h",
+            "funcs": {0x9AC0: "inf1_spu_edge_codec_9ac0", 0x9C40: "inf1_spu_edge_codec_9c40", 0x9E40: "inf1_spu_edge_codec_9e40",
+                      0x9E50: "inf1_spu_edge_codec_9e50", 0xA000: "inf1_spu_edge_codec_a000",
+                      0x62B8: "inf1_spu_edge_codec_62b8", 0x62D0: "inf1_spu_edge_codec_62d0", 0x62E8: "inf1_spu_edge_codec_62e8",
+                      0x6300: "inf1_spu_edge_codec_6300", 0x6318: "inf1_spu_edge_codec_6318"},
+            "needs": "_region_{addr:05X}_merged(spu_context* ctx, uint8_t* ls, uint32_t csr)\n{{",
+        }),
     },
 }
 NATIVE_BASE = 0x4000            # lift_jobmods.BASE
@@ -100,6 +118,35 @@ MERGE = {
          (0xDFB0, 0xE018, 0xE098, 0xE120, 0xE1C8, 0xE818, 0xEAE8, 0xED08, 0xEF1C, 0xEFC8)),
     ),
 }
+
+# Threaded loops with a conditional jump through a register (`binz $rc, $rt`: the loop's back edge and its ways out):
+# the region compiler leaves such a piece to the lifted code, so every turn of the loop (four vertices) goes through
+# the dispatcher twice. A toolkit whose spu_regions.py has MERGE_COND_LEAVE compiles them in a merged function; with
+# an older one these groups are not passed (and the NATIVE part that needs them is left out with a note).
+# The Edge geometry job's vertex attribute codecs (tools/edge_codec/README.md), one group a format:
+MERGE_COND = {
+    "jobmod_2e6aac472eee_ec2c0": (
+        # decompression, entered through the table at 0x10640 (format 1..7) from 0x93E4 (`bisl $r0, $r54`)
+        ((0x9AC0,), (0x9B00, 0x9B58, 0x9B78)),                  # F32
+        ((0x9C40,), (0x9C98, 0x9D20, 0x9D40)),                  # F16
+        ((0x9E40, 0x9E50), (0x9E58, 0x9E98, 0x9F20, 0x9F40)),   # U8N / U8, S16N / S16
+        ((0xA000,), (0xA050, 0xA0E0)),                          # X11Y11Z10N
+        # compression, entered through the switch at 0x6280 (`bi $r20`) by stubs that set r3/r4/r8-r10 and `br`
+        ((0x6318,), (0xAE00, 0xAE80, 0xAF20, 0xAF58)),          # F32
+        ((0x62B8,), (0xB080, 0xB0E8, 0xB198, 0xB1D8)),          # S16N / S16
+        ((0x62E8,), (0xB300, 0xB380, 0xB438, 0xB478)),          # F16
+        ((0x62D0,), (0xB600, 0xB668, 0xB718, 0xB758)),          # U8N / U8
+        ((0x6300,), (0xB880, 0xB900, 0xB9E0, 0xBA20)),          # X11Y11Z10N
+    ),
+}
+
+
+def merge_groups(toolkit, name):
+    """The --merge groups for `name` this toolkit can compile."""
+    text = (toolkit / "tools/spu_regions.py").read_text()
+    if "--merge" not in text:
+        return []
+    return list(MERGE.get(name, ())) + (list(MERGE_COND.get(name, ())) if "MERGE_COND_LEAVE" in text else [])
 
 
 def native(regc, name, raw):
@@ -189,9 +236,8 @@ def regions(toolkit, elf, name, outdir, extra, skip):
         cmd += ["--extra-funcs", ",".join("%x" % x for x in sorted(extra))]
     if skip:
         cmd += ["--skip-at", ",".join("%x" % x for x in sorted(skip))]
-    if name in MERGE and "--merge" in (toolkit / "tools/spu_regions.py").read_text():
-        for roots, members in MERGE[name]:
-            cmd += ["--merge", "+".join("%x" % x for x in roots) + ":" + ",".join("%x" % x for x in members)]
+    for roots, members in merge_groups(toolkit, name):
+        cmd += ["--merge", "+".join("%x" % x for x in roots) + ":" + ",".join("%x" % x for x in members)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)

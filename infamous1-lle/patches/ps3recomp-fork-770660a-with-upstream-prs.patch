@@ -166439,10 +166439,10 @@ index 00b771d5..3adb9596 100644
      hp = os.path.join(args.output, args.header_name)
 diff --git a/tools/spu_regions.py b/tools/spu_regions.py
 new file mode 100644
-index 00000000..a6d37844
+index 00000000..e95391e2
 --- /dev/null
 +++ b/tools/spu_regions.py
-@@ -0,0 +1,2275 @@
+@@ -0,0 +1,2289 @@
 +#!/usr/bin/env python3
 +"""
 +SPU region compiler -- whole SPU functions as C functions with registers in
@@ -166493,6 +166493,8 @@ index 00000000..a6d37844
 +registers stay in locals; any other address leaves as it does from a region (registers written to the context first).
 +Its instructions, their order and their arithmetic are the regions' own: same Emit, same checks. It writes every
 +register it changed at every way out (live-out: everything), so its result does not rest on the liveness analysis.
++A conditional `binz/biz/bihz/bihnz $rc, $rt` (not a return) in a merged function is a branch on $rc to a jump through
++$rt as above; outside --merge it still leaves the function to the lifted code.
 +The regions themselves are emitted exactly as without --merge; nothing calls the merged function but the caller's
 +own glue (<prefix>region_<ROOT>_merged_ok(ctx) says whether the constants it was compiled with are in local store).
 +"""
@@ -166509,6 +166511,7 @@ index 00000000..a6d37844
 +
 +COND = {"brz", "brnz", "brhz", "brhnz"}
 +CRET = {"biz", "binz", "bihz", "bihnz"}
++MERGE_COND_LEAVE = True     # --merge compiles `binz $rc, $rt` (callers test for this name)
 +FP = {"fa", "fs", "fm", "fma", "fms", "fnms"}
 +FCMP = {"fcgt", "fceq", "fcmgt", "fcmeq"}
 +SKIP = {"nop", "lnop", "hbr", "hbra", "hbrr", "fscrwr", "mtspr"}
@@ -166848,6 +166851,17 @@ index 00000000..a6d37844
 +                    if (lr == 0 and a not in self.lifter.bi_r0_jump) or a in self.lifter.link_return:
 +                        b.term = ("cret", mn[2:], cr, lr, a + 4)
 +                        b.succ = [a + 4]
++                    elif group and b.ied is None:
++                        # --merge only: `binz $rc, $rt` (a threaded loop's back edge or way out) is a branch on
++                        # $rc to a block of its own at a + 2 (no instruction is there) that leaves through $rt as
++                        # a `bi $rt` does: a goto when $rt is a member, else out through the context. Without
++                        # --merge such a function is still left to the lifted code (regions unchanged).
++                        sb = Block(a + 2)
++                        sb.term = ("leave", lr)
++                        sb.succ = sorted(group)
++                        blocks[a + 2] = sb
++                        b.term = ("if", mn[2:], cr, a + 2, a + 4)
++                        b.succ = [a + 2, a + 4]
 +                    else:
 +                        raise Reject("computed conditional jump at %X" % a)
 +                elif mn == "bi":
