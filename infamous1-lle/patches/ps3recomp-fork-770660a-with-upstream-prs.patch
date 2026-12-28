@@ -32453,10 +32453,10 @@ index 00000000..cc7502f7
 +#endif
 diff --git a/libs/video/rsx_vk_vs_window.h b/libs/video/rsx_vk_vs_window.h
 new file mode 100644
-index 00000000..3a026a25
+index 00000000..afb53315
 --- /dev/null
 +++ b/libs/video/rsx_vk_vs_window.h
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,437 @@
 +/* VK_VS_WINDOW: vertex constants addressed per draw by the instance index, so
 + * the constant descriptor set stays bound across draws.
 + *
@@ -32840,6 +32840,20 @@ index 00000000..3a026a25
 +    return o.p;
 +}
 +
++/* Whether window w (rows rows) already holds vertex slot b and fragment slot
++ * p (p_rows rows) in buffer buf: rsx_fsw_place would keep it. The backend
++ * asks before it reuses the last fragment slot; when not, the block is
++ * copied again next to this draw's vertex slot (the same bytes), so the
++ * joint window moves no more often than the vertex slots' alone would. */
++static inline int rsx_fsw_holds(const rsx_vsw_win* w, uint64_t buf, uint64_t b, uint64_t p, uint32_t p_rows,
++                                uint32_t rows, uint64_t buf_size)
++{
++    const uint64_t win = (uint64_t)rows * 16u;
++    const uint64_t b_end = b + (uint64_t)RSX_VSW_SLOT_ROWS * 16u, p_end = p + (uint64_t)p_rows * 16u;
++    const uint64_t lo = b < p ? b : p, hi = b_end > p_end ? b_end : p_end;
++    return w->buf == buf && buf && lo >= w->base && hi <= w->base + win && w->base + win <= buf_size;
++}
++
 +/* Places both slots of a draw in one window: the vertex slot b (514 rows)
 + * and the fragment slot p (p_rows rows the program reads), with the same
 + * rules as rsx_vsw_place. *ro_vs = (b - base) / 16, *ro_ps = (p - base) / 16,
@@ -33141,7 +33155,7 @@ index 5752611d..65f16ed1 100644
  const char* rsx_vp_vec_name(u32 op);
  const char* rsx_vp_sca_name(u32 op);
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index e2687b79..1273a24b 100644
+index e2687b79..0d083630 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -38,27 +38,64 @@
@@ -38149,7 +38163,7 @@ index e2687b79..1273a24b 100644
      default:     return VK_BLEND_FACTOR_ONE;
      }
  }
-@@ -2495,27 +6049,658 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
+@@ -2495,27 +6049,666 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
      return s;
  }
  
@@ -38341,7 +38355,12 @@ index e2687b79..1273a24b 100644
 + *       W + 16*(fs_ro + r) = its slot + 16*r, the same bytes. One with no
 + *       constant block (NC) reads nothing through the PS binding: offset W.
 + *       Where no window holds both slots the draw keeps its PS slot (fs_ro 0,
-+ *       the vertex slot windowed alone).
++ *       the vertex slot windowed alone). The PS block changes on few draws
++ *       (1.4% in inFAMOUS) while every draw takes a new vertex slot, so the
++ *       last PS slot falls behind; where the window does not hold it with
++ *       this draw's vertex slot, it is not reused but copied again next to
++ *       the vertex slot (the same bytes; rsx_fsw_holds). The window then
++ *       moves as often as for the vertex slots alone.
 + *   =2 verify: the programs are rewritten (fs_ro is 0, the PS offset the
 + *       draw's own slot) and every joint window is placed on a shadow window
 + *       and its arithmetic checked; "bad" must stay 0. Unset vs =2 differs
@@ -38353,6 +38372,9 @@ index e2687b79..1273a24b 100644
 +    rsx_vsw_win win;                /* =2: the shadow joint window */
 +    VkBuffer ubuf[4]; VkDescriptorSet uset[4]; u32 n_u;   /* set 0 with the PS binding a whole window wide */
 +    unsigned long long rewritten, kept, nc, draws, windowed, nc_draws, fallback, checked, bad;
++    unsigned long long recopied;    /* PS blocks copied again next to the vertex slot (rsx_fsw_holds) */
++    unsigned long long far_vs;      /* fallbacks with the vertex slot reused (VK_VS_SAME / unchanged) */
++    int vs_reused;                  /* this draw reuses the last vertex slot (set where the slots are taken) */
 +} s_fsw = { .on = -1 };
 +static int vk_vsw_on(void)
 +{
@@ -38812,7 +38834,7 @@ index e2687b79..1273a24b 100644
          if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
          return 0;
      }
-@@ -2523,43 +6708,93 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+@@ -2523,43 +6716,93 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
      if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
      u32 slot = VK_ENG_MAX_PIPE;
      for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) if (!s_epipe[i].used) { slot = i; break; }
@@ -38913,7 +38935,7 @@ index e2687b79..1273a24b 100644
      const rsx_be_render_state* rs = &P->rs;
  
      VkPipelineShaderStageCreateInfo st[2] = {
-@@ -2587,12 +6822,14 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+@@ -2587,12 +6830,14 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
       * screen the same one D3D's viewport produces. */
      VkPipelineRasterizationStateCreateInfo ras = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
@@ -38928,7 +38950,7 @@ index e2687b79..1273a24b 100644
          .lineWidth = 1.0f };
      VkPipelineMultisampleStateCreateInfo ms = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-@@ -2609,92 +6846,511 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+@@ -2609,92 +6854,511 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
          .depthWriteEnable = (rs->depth_test && rs->depth_write) ? VK_TRUE : VK_FALSE,
          .depthCompareOp = vk_gcm_compare(rs->depth_func),
          .stencilTestEnable = rs->stencil_enable ? VK_TRUE : VK_FALSE,
@@ -39461,7 +39483,7 @@ index e2687b79..1273a24b 100644
  }
  static void vk_eng_bind_vertex_textures(void* user, const u32* textures,
                                          const rsx_be_sampler_desc* samplers, u32 mask)
-@@ -2705,24 +7361,111 @@ static void vk_eng_bind_vertex_textures(void* user, const u32* textures,
+@@ -2705,24 +7369,111 @@ static void vk_eng_bind_vertex_textures(void* user, const u32* textures,
  static void vk_eng_set_viewport(void* user, float x, float y, float w, float h)
  {
      (void)user;
@@ -39580,7 +39602,7 @@ index e2687b79..1273a24b 100644
      VkImageView views[RSX_BE_MAX_COLOR_TARGETS + 1];
      for (u32 i = 0; i < n; i++) views[i] = s_eobj[rt[i]].im.view;
      views[n] = dview;
-@@ -2732,190 +7475,3207 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
+@@ -2732,190 +7483,3227 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
      VkFramebuffer fb = VK_NULL_HANDLE;
      if (pvkCreateFramebuffer(s_vk.device, &fci, NULL, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
      memcpy(s_e2.fb[s_e2.fb_count].key, key, sizeof key);
@@ -41467,10 +41489,11 @@ index e2687b79..1273a24b 100644
 +           r[VK_VSW_R_VB] / e, r[VK_VSW_R_IB] / e);
 +    if (s_fsw.on > 0)
 +        VK_LOG("FS window: %llu programs rewritten, %llu without constants, %llu kept; %llu draws: %llu windowed, "
-+               "%llu without constants on the window's offset, %llu on their own PS slot (no window holds both); "
++               "%llu without constants on the window's offset, %llu on their own PS slot (no window holds both; "
++               "%llu of them with the vertex slot reused); %llu PS blocks copied again next to the vertex slot; "
 +               "verify %llu checked, %llu bad\n",
 +               s_fsw.rewritten, s_fsw.nc, s_fsw.kept, s_fsw.draws, s_fsw.windowed, s_fsw.nc_draws, s_fsw.fallback,
-+               s_fsw.checked, s_fsw.bad);
++               s_fsw.far_vs, s_fsw.recopied, s_fsw.checked, s_fsw.bad);
 +}
 +/* VK_VS_WINDOW's statistics: what this draw recorded besides the draw, from
 + * the filter state before (a) and after (b) its binds. */
@@ -41528,7 +41551,7 @@ index e2687b79..1273a24b 100644
 +        m = rsx_fsw_place(&w, id, (u64)dyn[0], (u64)dyn[1], P->fs_rows, (u64)s_eb.ub_align, s_vsw.rows,
 +                          (u64)s_eb.ub.size, VK_VSW_BACK, &r, &rp);
 +        if (m >= 0) joint = 1;
-+        else { w = s_vsw.win; s_fsw.fallback++; }
++        else { w = s_vsw.win; s_fsw.fallback++; s_fsw.far_vs += (unsigned)s_fsw.vs_reused; }
 +    }
 +    if (!joint)
 +        m = rsx_vsw_place(&w, id, (u64)*dyn0, (u64)s_eb.ub_align, s_vsw.rows, (u64)s_eb.ub.size,
@@ -41560,7 +41583,7 @@ index e2687b79..1273a24b 100644
 +        u32 a = 0, b = 0;
 +        const int fm = rsx_fsw_place(&fw, id, (u64)dyn[0], (u64)dyn[1], P->fs_rows, (u64)s_eb.ub_align,
 +                                     s_vsw.rows, (u64)s_eb.ub.size, VK_VSW_BACK, &a, &b);
-+        if (fm < 0) s_fsw.fallback++;
++        if (fm < 0) { s_fsw.fallback++; s_fsw.far_vs += (unsigned)s_fsw.vs_reused; }
 +        else {
 +            const u64 al = s_eb.ub_align > 16u ? (u64)s_eb.ub_align : 16u;
 +            s_fsw.win = fw;
@@ -41864,13 +41887,30 @@ index e2687b79..1273a24b 100644
 +            voff = vk_eb_take(&vh, vb_end, vbytes, vb_al);
 +            ioff = ibytes ? vk_eb_take(&ih, ib_end, ibytes, 16u) : 0;
 +            const int reuse_vs = !s_e2.vs_dirty && s_eb.have_uvs;
-+            const int reuse_ps = !s_e2.ps_dirty && s_eb.have_ups;
++            int reuse_ps = !s_e2.ps_dirty && s_eb.have_ups;
 +            /* VK_UB_PACK: rows and tail only (vk_vsx_take). */
 +            const int pack = !reuse_vs && !s_rg.on && s_e2.vs_ranged && vk_ub_pack_on();
 +            vk_vsx_plan pk = { 0, 0, 0, 0 };
 +            const VkDeviceSize uvs = reuse_vs ? s_eb.last_uvs
 +                                   : pack ? vk_vsx_take(&uh, ub_end, vsb, &pk)
 +                                          : vk_eb_take(&uh, ub_end, vsb, s_eb.ub_align);
++            /* VK_FS_WINDOW: the last PS slot is not reused when the window
++             * does not hold it together with this draw's vertex slot (the
++             * window has to move, or cannot hold both at all): the block --
++             * unchanged, ucpu holds what that slot holds -- is copied again
++             * at the head, next to the vertex slot, so the window moves no
++             * more often than for the vertex slots alone. Only where the
++             * engine's block covers every row the program reads (else the
++             * rows past it would be other ring bytes, here and there). */
++            int fsw_recopy = 0;
++            if (reuse_ps && uvs != (VkDeviceSize)-1 && s_fsw.on > 0 && s_vsw.on == 1 && P->fsw == VK_FSW_RW &&
++                !s_rg.on && psb >= P->fs_rows * 16u) {
++                u64 id = 0; memcpy(&id, &s_eb.ub.buf, sizeof s_eb.ub.buf < sizeof id ? sizeof s_eb.ub.buf : sizeof id);
++                if (!rsx_fsw_holds(s_fsw.on == 2 ? &s_fsw.win : &s_vsw.win, id, (u64)uvs, (u64)s_eb.last_ups,
++                                   P->fs_rows, s_vsw.rows, (u64)s_eb.ub.size)) {
++                    reuse_ps = 0; fsw_recopy = 1;
++                }
++            }
 +            const VkDeviceSize ups = (uvs == (VkDeviceSize)-1) ? uvs :
 +                                     (reuse_ps ? s_eb.last_ups : vk_eb_take(&uh, ub_end, psb, s_eb.ub_align));
 +            if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1) {
@@ -41917,7 +41957,9 @@ index e2687b79..1273a24b 100644
 +                    if (!reuse_ps) {
 +                        memcpy((u8*)s_eb.ub.ptr + ups, vk_eng_ucpu() + s_g.ps_off, psb);
 +                        s_eb.last_ups = ups; s_eb.have_ups = 1; s_e2.ps_dirty = 0;
++                        s_fsw.recopied += (unsigned)fsw_recopy;
 +                    }
++                    s_fsw.vs_reused = reuse_vs;
 +                    dyn_offs[0] = (u32)uvs;
 +                    dyn_offs[1] = (u32)ups;
 +                    ubuf = s_eb.ub.buf;
@@ -42906,7 +42948,7 @@ index e2687b79..1273a24b 100644
  static const rsx_draw_backend s_vk_engine_backend = {
      .user                 = NULL,
      .init                 = vk_eng_init,
-@@ -2923,29 +10683,83 @@ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -2923,29 +10711,83 @@ static const rsx_draw_backend s_vk_engine_backend = {
      .submit_and_wait      = vk_eng_submit_and_wait,
      .texture_create       = vk_eng_texture_create,
      .texture_upload       = vk_eng_texture_upload,
@@ -42993,7 +43035,7 @@ index e2687b79..1273a24b 100644
  };
  
  static rsx_backend s_vulkan_backend = {
-@@ -2963,18 +10777,67 @@ static rsx_backend s_vulkan_backend = {
+@@ -2963,18 +10805,67 @@ static rsx_backend s_vulkan_backend = {
  /* ---------------------------------------------------------------------------
   * Public entry points
   * -------------------------------------------------------------------------*/
@@ -43062,7 +43104,7 @@ index e2687b79..1273a24b 100644
      VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                                  .pApplicationInfo = &app };
      if (s_vk.windowed) {
-@@ -2982,6 +10845,11 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -2982,6 +10873,11 @@ static int vk_init_all(u32 width, u32 height, const char* title)
          ci.ppEnabledExtensionNames = s_vk.inst_exts;
      }
      VkResult ir = pvkCreateInstance(&ci, NULL, &s_vk.instance);
@@ -43074,7 +43116,7 @@ index e2687b79..1273a24b 100644
      if (ir != VK_SUCCESS && s_vk.windowed) {
          vk_window_drop("vkCreateInstance with the surface extensions failed");
          ci.enabledExtensionCount = 0;
-@@ -2993,9 +10861,9 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -2993,9 +10889,9 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      if (s_vk.windowed) {
          if (vk_load_wsi_instance_functions()) {
              vk_window_drop("the driver has no surface functions");
@@ -43086,7 +43128,7 @@ index e2687b79..1273a24b 100644
              vk_window_drop(why);
          }
      }
-@@ -3016,14 +10884,105 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -3016,14 +10912,105 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      memset(&want, 0, sizeof want);
      pvkGetPhysicalDeviceFeatures(s_vk.phys, &have);
      want.textureCompressionBC = have.textureCompressionBC;
@@ -43194,7 +43236,7 @@ index e2687b79..1273a24b 100644
      if (s_vk.windowed && vk_load_wsi_device_functions())
          vk_window_drop("the driver has no swapchain functions");
      pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
-@@ -3039,6 +10998,18 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -3039,6 +11026,18 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      VK_CHECK(pvkAllocateCommandBuffers(s_vk.device, &cai, &s_vk.cmd), "vkAllocateCommandBuffers");
      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
      VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_vk.fence), "vkCreateFence");
@@ -43213,7 +43255,7 @@ index e2687b79..1273a24b 100644
  
      if (vk_pick_depth_format()) return -1;
      if (vk_create_image(&s_vk.color, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
-@@ -3046,9 +11017,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -3046,9 +11045,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
      if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -43225,7 +43267,7 @@ index e2687b79..1273a24b 100644
      if (vk_create_render_pass()) return -1;
      if (vk_create_pipeline_objects()) return -1;
      if (vk_guest_init()) {
-@@ -3063,11 +11035,11 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -3063,11 +11063,11 @@ static int vk_init_all(u32 width, u32 height, const char* title)
       * null backend makes the same choice). */
      if (vk_begin()) return -1;
      vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
@@ -43239,7 +43281,7 @@ index e2687b79..1273a24b 100644
      pvkCmdClearColorImage(s_vk.cmd, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &cr);
      pvkCmdClearDepthStencilImage(s_vk.cmd, s_vk.depth.img, VK_IMAGE_LAYOUT_GENERAL, &far_plane, 1, &dr);
      if (vk_submit_and_wait()) return -1;
-@@ -3104,28 +11076,47 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+@@ -3104,28 +11104,47 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
      else
          rsx_set_backend(&s_vulkan_backend);
      VK_LOG("%s path\n", s_vk.eng_active ? "register-file draw engine" : "vtable");
@@ -43290,7 +43332,7 @@ index e2687b79..1273a24b 100644
          vk_guest_shutdown();
          for (int i = 0; i < VK_PIPELINE_SLOTS; i++)
              if (s_vk.pipelines[i]) pvkDestroyPipeline(s_vk.device, s_vk.pipelines[i], NULL);
-@@ -3133,6 +11124,7 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -3133,6 +11152,7 @@ void rsx_vulkan_backend_shutdown(void)
          if (s_vk.desc_pool)   pvkDestroyDescriptorPool(s_vk.device, s_vk.desc_pool, NULL);
          if (s_vk.set_layout)  pvkDestroyDescriptorSetLayout(s_vk.device, s_vk.set_layout, NULL);
          if (s_vk.sampler)     pvkDestroySampler(s_vk.device, s_vk.sampler, NULL);
@@ -43298,7 +43340,7 @@ index e2687b79..1273a24b 100644
          for (u32 i = 0; i < s_vk.samp_count; i++)
              pvkDestroySampler(s_vk.device, s_vk.samp_cache[i].s, NULL);
          if (s_vk.vs)          pvkDestroyShaderModule(s_vk.device, s_vk.vs, NULL);
-@@ -3143,34 +11135,101 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -3143,34 +11163,101 @@ void rsx_vulkan_backend_shutdown(void)
          vk_destroy_image(&s_vk.dummy);
          vk_destroy_image(&s_vk.depth);
          vk_destroy_image(&s_vk.color);
@@ -43400,7 +43442,7 @@ index e2687b79..1273a24b 100644
  }
  
  u32 rsx_vulkan_backend_debug_color(void) { return s_vk.clear_argb; }
-@@ -3186,4 +11245,9 @@ u32 rsx_vulkan_backend_guest_draws(void)
+@@ -3186,4 +11273,9 @@ u32 rsx_vulkan_backend_guest_draws(void)
      return s_vk.eng_active ? rsx_draw_engine_guest_draws() : s_g.last_draws;
  }
  
@@ -51164,10 +51206,10 @@ index 00000000..0a7cafd0
 +}
 diff --git a/libs/video/tests/test_vk_draw_stream.c b/libs/video/tests/test_vk_draw_stream.c
 new file mode 100644
-index 00000000..ad5e5805
+index 00000000..a9ce6b6b
 --- /dev/null
 +++ b/libs/video/tests/test_vk_draw_stream.c
-@@ -0,0 +1,1003 @@
+@@ -0,0 +1,1029 @@
 +/* VK_VB_BASE / VK_VB_BASE_ALIGN / VK_FB_LAST / VK_AB_FRAME (and every other
 + * per-draw saver of vk_eng_draw): what each draw makes the GPU read must not
 + * depend on the knobs.
@@ -51224,7 +51266,8 @@ index 00000000..ad5e5805
 + * the rewrite kept. VK_FS_WINDOW=1 and =2 must give VK_VS_WINDOW=1's digest;
 + * =2's check ("FS window: ... bad") must stay 0. stderr "recorded:" is what
 + * the windowed draws recorded besides the draw (the multi-draw candidates
-+ * are the rest); T_GAME=1 runs the stream at a frame's rates for it.
++ * are the rest); T_GAME=1 runs the stream at a frame's rates for it, and
++ * T_GAME=2 at the rates measured on the device (see t_game).
 + * VK_MDI (with VK_VS_WINDOW=1 VK_IB_FIRSTINDEX=1 VK_VB_BASE=1) records runs of
 + * draw-only draws as one vkCmdDrawIndexedIndirect / vkCmdDrawIndirect. The
 + * stand-ins for those expand the commands from the ring into the plain draw
@@ -51456,6 +51499,18 @@ index 00000000..ad5e5805
 + * vertices, the pixel constants new on 95% of draws (the device binds set 0
 + * on about every draw under VK_VS_WINDOW: its PS offset). The digests compare within one setting, as always. */
 +static int t_game;
++/* T_GAME=2: the device's rates (inFAMOUS on the SM8750, log xv951: of the
++ * windowed draws 0.4% begin a pass, 1.5% bind a pipeline, 10% a texture set,
++ * 0.5% a dynamic state; the pixel constants new on 1.4%; a new vertex slot on
++ * every draw, ~5 to a VK_UB_PACK chunk; nearly all programs windowed, no
++ * pixel program without constants; the vertices and indices resident). */
++/* T_VS_HOLD=1: the vertex constants stay the same for 3000 draws at a time
++ * (VK_VS_SAME reuses their slot) while the pixel constants -- 256-byte
++ * blocks, of which the programs read the first 64 -- change on every draw:
++ * the vertex slot falls behind the fresh pixel slots, the pair a
++ * VK_FS_WINDOW window cannot always hold. */
++static int t_vs_hold;
++static const u32 t_game2_pipes[4] = { 0, 1, 3, 6 };   /* windowed, rewritten pair, stride dividing 960 */
 +static void t_draw_common(uint32_t count, const u32* idx, int64_t base, uint32_t fi)
 +{
 +    n_draw++;
@@ -51891,6 +51946,7 @@ index 00000000..ad5e5805
 +    t_steps = steps;
 +    { const char* e = getenv("T_INSN"); t_insn_mode = e ? atoi(e) : 0; }
 +    { const char* e = getenv("T_GAME"); t_game = e ? atoi(e) : 0; }
++    { const char* e = getenv("T_VS_HOLD"); t_vs_hold = e ? atoi(e) : 0; }
 +    const unsigned long long insn0 = t_insns();
 +#define T_SET0(name) { void* z_ = (void*)t_zero; memcpy(&p##name, &z_, sizeof z_); }
 +    VK_INSTANCE_FNS(T_SET0)
@@ -51995,7 +52051,7 @@ index 00000000..ad5e5805
 +    vk_eng_bind_targets(NULL, &rt, 1, zt);
 +    vk_eng_bind_pipeline(NULL, 1);
 +    for (u32 i = 0; i < sizeof rows / sizeof rows[0]; i++) rows[i] = (float)(rnd() & 0xFFFF);
-+    t_vs_first = 0; t_vs_count = 4; t_vs_tail = 32; t_ps_bytes = 64;
++    t_vs_first = 0; t_vs_count = 4; t_vs_tail = 32; t_ps_bytes = t_vs_hold ? 256u : 64u;   /* (T_VS_HOLD: more ring a draw) */
 +    vk_eng_bind_vs_constants_range(NULL, rows, t_vs_first, t_vs_count, tail, t_vs_tail, VK_VPCONST_BYTES);
 +    vk_eng_bind_ps_constants(NULL, psb, t_ps_bytes);
 +    vk_eng_bind_textures(NULL, tex, smp, tmask);
@@ -52008,7 +52064,7 @@ index 00000000..ad5e5805
 +         * whatever happened to the caches in between. */
 +        if (step % 3000u == 0u) for (u32 i = 0; i < 4u; i++) wset[i] = rnd() % T_NRT;
 +        const int quiet = step + 1u == t_steps / 2u || step == t_steps / 2u;   /* see t_events */
-+        if ((t_game ? r < 3u : r < 30u) && !quiet) {     /* another target set */
++        if ((t_game == 2 ? r < 4u : t_game ? r < 3u : r < 30u) && !quiet) {     /* another target set */
 +            const u32 k = (rnd() % 8u) ? wset[rnd() & 3u] : rnd() % T_NRT, zr = rnd() & 15u;
 +            rt = rt_h[k];
 +            /* mostly its own zeta; none; or another target's, of another size */
@@ -52039,8 +52095,13 @@ index 00000000..ad5e5805
 +            vk_eng_bind_textures(NULL, tex, s2, tmask);
 +            restore_due = 1;
 +        }
-+        if (r >= 30u && r < (t_game ? 180u : 250u) && !quiet) {   /* another material */
-+            cur_pipe = rnd() % T_PIPES;
++        if (t_game == 2 && r >= 45u && r < 130u && !quiet) {      /* another texture, same program */
++            const u32 u = rnd() % 4u;
++            tex[u] = T_TEX0 + rnd() % T_NTEX; tmask |= 1u << u;
++            smp[u].wrap_t = 1; smp[u].wrap_r = 1;
++        }
++        if (r >= 30u && r < (t_game == 2 ? 45u : t_game ? 180u : 250u) && !quiet) {   /* another material */
++            cur_pipe = (t_game == 2 && rnd() % 100u) ? t_game2_pipes[rnd() % 4u] : rnd() % T_PIPES;
 +            vk_eng_bind_pipeline(NULL, cur_pipe + 1u);
 +            tmask = 0;
 +            const u32 nt = rnd() % 5u;
@@ -52051,7 +52112,13 @@ index 00000000..ad5e5805
 +            }
 +        }
 +        if (!restore_due) vk_eng_bind_textures(NULL, tex, smp, tmask);
-+        if (r % 7u != 0u) {                              /* most draws move their constants */
++        if (t_game == 2) {                               /* new rows on every draw */
++            t_vs_first = 0u; t_vs_count = 60u + rnd() % 80u;
++            for (u32 i = 0; i < t_vs_count * 4u; i += 17u) rows[i] = (float)(rnd() & 0xFFFFF);
++            t_vs_tail = 32u;
++            tail[rnd() & 7u] = (float)(rnd() & 0xFF);
++            vk_eng_bind_vs_constants_range(NULL, rows, t_vs_first, t_vs_count, tail, t_vs_tail, VK_VPCONST_BYTES);
++        } else if (t_vs_hold ? step % 3000u == 0u : r % 7u != 0u) {   /* most draws move their constants */
 +            t_vs_first = rnd() % 200u; t_vs_count = 1u + rnd() % 24u;
 +            for (u32 i = 0; i < t_vs_count * 4u; i++) rows[(t_vs_first * 4u) + i] = (float)(rnd() & 0xFFFFF);
 +            t_vs_tail = 32u;
@@ -52061,23 +52128,24 @@ index 00000000..ad5e5805
 +            /* the same rows again (VK_VS_SAME's case) */
 +            vk_eng_bind_vs_constants_range(NULL, rows, t_vs_first, t_vs_count, tail, t_vs_tail, VK_VPCONST_BYTES);
 +        }
-+        if (t_game ? rnd() % 20u != 0u : r % 5u == 0u) { psb[rnd() & 15u] = (float)(rnd() & 0xFF); }
++        if (t_vs_hold || (t_game == 2 ? rnd() % 70u == 0u : t_game ? rnd() % 20u != 0u : r % 5u == 0u)) { psb[rnd() & 15u] = (float)(rnd() & 0xFF); }
 +        vk_eng_bind_ps_constants(NULL, psb, t_ps_bytes);
-+        if (t_game ? rnd() % 500u == 0u : r % 11u == 0u) vk_eng_set_viewport(NULL, 0, 0, (float)(64u + rnd() % 1200u), (float)(64u + rnd() % 600u));
-+        if (t_game ? rnd() % 300u == 0u : r % 13u == 0u) vk_eng_set_scissor(NULL, rnd() % 100u, rnd() % 100u, 64u + rnd() % 1000u, 64u + rnd() % 500u);
-+        if (t_game ? rnd() % 200u == 0u : r % 17u == 0u) vk_eng_set_stencil_ref(NULL, rnd() & 0xFFu);
-+        if (r % 97u == 0u) vk_eng_set_depth_clamp(NULL, (int)(rnd() & 1u));
++        if (t_game ? rnd() % (t_game == 2 ? 600u : 500u) == 0u : r % 11u == 0u) vk_eng_set_viewport(NULL, 0, 0, (float)(64u + rnd() % 1200u), (float)(64u + rnd() % 600u));
++        if (t_game ? rnd() % (t_game == 2 ? 600u : 300u) == 0u : r % 13u == 0u) vk_eng_set_scissor(NULL, rnd() % 100u, rnd() % 100u, 64u + rnd() % 1000u, 64u + rnd() % 500u);
++        if (t_game ? rnd() % (t_game == 2 ? 600u : 200u) == 0u : r % 17u == 0u) vk_eng_set_stencil_ref(NULL, rnd() & 0xFFu);
++        if (t_game == 2 ? rnd() % 4000u == 0u : r % 97u == 0u) vk_eng_set_depth_clamp(NULL, (int)(rnd() & 1u));
 +
 +        const u32 stride = t_strides[cur_pipe];
 +        /* geometry: resident vertices mostly, sometimes staged */
-+        const u32 slot = rnd() % T_NVB;
++        /* (T_GAME=2: each program's meshes, rarely replaced) */
++        const u32 slot = t_game == 2 ? (rnd() % (T_NVB / T_PIPES)) * T_PIPES + cur_pipe : rnd() % T_NVB;
 +        t_vb* v = &vbs[slot];
-+        if (v->h && (v->stride != stride || (rnd() % 50u) == 0u)) {
++        if (v->h && (v->stride != stride || (rnd() % (t_game == 2 ? 3000u : 50u)) == 0u)) {
 +            vk_eng_vbuf_release(NULL, v->h); v->h = 0;
 +            if (ibs[slot].h) { vk_eng_vbuf_release(NULL, ibs[slot].h); ibs[slot].h = 0; }
 +        }
-+        const int staged = (rnd() % (t_game ? 50u : 6u)) == 0u;
-+        const rsx_topology topo = ((rnd() % 9u) || quiet) ? RSX_TOPOLOGY_TRIANGLES : RSX_TOPOLOGY_TRIANGLE_STRIP;
++        const int staged = (rnd() % (t_game == 2 ? 100u : t_game ? 50u : 6u)) == 0u;
++        const rsx_topology topo = ((rnd() % (t_game == 2 ? 400u : 9u)) || quiet) ? RSX_TOPOLOGY_TRIANGLES : RSX_TOPOLOGY_TRIANGLE_STRIP;
 +        if (staged) {
 +            const u32 n = 3u + rnd() % 60u;
 +            if (t_insn_mode) memset(scratch, (int)step, n * stride); else for (u32 i = 0; i < n * stride; i++) scratch[i] = (u8)rnd();
@@ -52093,7 +52161,7 @@ index 00000000..ad5e5805
 +                if (!v->h) { n_vbfail++; continue; }
 +            }
 +            t_ib* ib = &ibs[slot];
-+            const u32 kind = rnd() % 4u;
++            const u32 kind = t_game == 2 ? (rnd() % 100u ? 2u : rnd() % 2u) : rnd() % 4u;
 +            if (kind == 0u) {
 +                if (t_insn_mode != 2) T_TIMED(vk_eng_draw_vbuf(NULL, topo, v->h, v->n, stride, NULL, 0));
 +            } else if (kind == 1u) {
@@ -52173,10 +52241,10 @@ index 00000000..ad5e5805
 +}
 diff --git a/libs/video/tests/test_vk_draw_stream_mutants.py b/libs/video/tests/test_vk_draw_stream_mutants.py
 new file mode 100644
-index 00000000..a1afdf61
+index 00000000..bf36ae98
 --- /dev/null
 +++ b/libs/video/tests/test_vk_draw_stream_mutants.py
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,404 @@
 +#!/usr/bin/env python3
 +"""Mutation check for test_vk_draw_stream.c's guard of VK_DC_GEN, VK_DRAW_MEMO,
 +VK_DS_MERGE, VK_MDI and VK_FS_WINDOW (rsx_vulkan_backend.c, rsx_vk_vs_window.h).
@@ -52244,11 +52312,15 @@ index 00000000..a1afdf61
 +MDI_MODES = {"m_plain": MDI_PRE, "m_sub": MDI_PRE + " T_SUB=5", "m_sysmem": MDI_PRE + " VK_FORCE_SYSMEM=3",
 +             "m_android": ANDROID + " VK_VS_WINDOW=1 T_SUB=7 T_MDI_MAX=4"}
 +MDI_KNOBS = {"on": "VK_MDI=1", "verify": "VK_MDI=2", "on+memos": "VK_MDI=1 VK_DC_GEN=1 VK_DRAW_MEMO=1 VK_DS_MERGE=1"}
-+# VK_FS_WINDOW: on VK_VS_WINDOW=1; plain (no VK_UB_PACK: vertex slots reused
-+# far below the fragment slot, so joint windows are refused too), sub-buffers,
-+# the Android defaults, and the stream at a frame's rates.
++# VK_FS_WINDOW: on VK_VS_WINDOW=1; plain, sub-buffers, the Android defaults,
++# the stream at a frame's rates, at the device's measured rates (pixel blocks
++# reused far behind the vertex slots: copied again), and with the vertex
++# constants held while the pixel ones change (vertex slots reused far behind
++# the fragment slots: joint windows refused).
 +FSW_MODES = {"f_plain": MDI_PRE, "f_sub": MDI_PRE + " T_SUB=5", "f_android": ANDROID + " VK_VS_WINDOW=1",
-+             "f_game": ANDROID + " VK_VS_WINDOW=1 T_GAME=1 VK_VB_BASE_ALIGN=960"}
++             "f_game": ANDROID + " VK_VS_WINDOW=1 T_GAME=1 VK_VB_BASE_ALIGN=960",
++             "f_dev": ANDROID + " VK_VS_WINDOW=1 T_GAME=2 VK_VB_BASE_ALIGN=960",
++             "f_hold": ANDROID + " VK_VS_WINDOW=1 T_VS_HOLD=1"}
 +FSW_KNOBS = {"on": "VK_FS_WINDOW=1", "verify": "VK_FS_WINDOW=2", "on+mdi+memos": "VK_FS_WINDOW=1 VK_MDI=1 VK_DC_GEN=1 VK_DRAW_MEMO=1 VK_DS_MERGE=1"}
 +
 +
@@ -52365,6 +52437,9 @@ index 00000000..a1afdf61
 +    # VK_VS_WINDOW's set, whose PS binding is the slot's size, not a window's
 +    "fsw_narrow_set": T("vk_vsw_uset(ubuf, fs != 0u);", "vk_vsw_uset(ubuf, 0);"),
 +    "fsw_narrow_binding": T("{ ubo, 0, fs ? (VkDeviceSize)s_vsw.rows * 16u : ps_cap } };", "{ ubo, 0, ps_cap } };"),
++    # the PS block's new slot next to the vertex slot taken but not written
++    "fsw_recopy_unwritten": T("                        memcpy((u8*)s_eb.ub.ptr + ups, vk_eng_ucpu() + s_g.ps_off, psb);\n                        s_eb.last_ups = ups;",
++                              "                        if (!fsw_recopy) memcpy((u8*)s_eb.ub.ptr + ups, vk_eng_ucpu() + s_g.ps_off, psb);\n                        s_eb.last_ups = ups;"),
 +}
 +# rsx_fsw_place, in a copy of the header
 +FSW_HDR_MUTANTS = {
@@ -52576,10 +52651,10 @@ index 00000000..a1afdf61
 +    sys.exit(main())
 diff --git a/libs/video/tests/test_vk_fs_window.c b/libs/video/tests/test_vk_fs_window.c
 new file mode 100644
-index 00000000..b671bab5
+index 00000000..4f3c8131
 --- /dev/null
 +++ b/libs/video/tests/test_vk_fs_window.c
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,503 @@
 +/*
 + * VK_FS_WINDOW (rsx_vk_vs_window.h): the fragment-program rewrite, its vertex
 + * half and the joint window placement, without a GPU.
@@ -52602,7 +52677,8 @@ index 00000000..b671bab5
 + *    auto-mapped locations): every fragment input keeps the location it had,
 + *    _rsx_psro has the same location as the vertex output of that name, is
 + *    Flat, and no other vertex output moved.
-+ * 4. rsx_fsw_place over slot pairs shaped like the batch ring's: every answer
++ * 4. rsx_fsw_place over slot pairs shaped like the batch ring's (and
++ *    rsx_fsw_holds, which must say "held" exactly when it keeps the window): every answer
 + *    has base + 16*ro_vs == b, base + 16*ro_ps == p, both slots inside the
 + *    window, both offsets < 4096, base aligned, the window inside the buffer;
 + *    a refusal leaves the window alone, and a pair that fits (with room for
@@ -53005,7 +53081,7 @@ index 00000000..b671bab5
 +{
 +    const uint64_t aligns[3] = { 16, 64, 256 };
 +    const uint32_t rowss[2] = { 4096, 1024 };
-+    unsigned long long pairs = 0, moves = 0, refused = 0, fit_refused = 0;
++    unsigned long long pairs = 0, moves = 0, refused = 0, fit_refused = 0, holds_checked = 0;
 +    for (int ai = 0; ai < 3; ai++)
 +    for (int ri = 0; ri < 2; ri++) {
 +        const uint64_t al = aligns[ai]; const uint32_t rows = rowss[ri];
@@ -53053,11 +53129,17 @@ index 00000000..b671bab5
 +            CHECK(w.base + 16ull * rows <= size, "window past the buffer");
 +            CHECK(w.buf == buf, "window in another buffer");
 +            if (m == 0) CHECK(before.base == w.base && before.buf == w.buf, "held window changed");
++            /* rsx_fsw_holds answers what rsx_fsw_place did with the window as it was */
++            CHECK(rsx_fsw_holds(&before, buf, b, p, pr, rows, size) == (m == 0), "holds %d, place %d",
++                  rsx_fsw_holds(&before, buf, b, p, pr, rows, size), m);
++            CHECK(rsx_fsw_holds(&w, buf, b, p, pr, rows, size), "the placed window does not hold its pair");
++            holds_checked++;
 +        }
 +        printf("joint place: align %3llu, %4u rows: %.2f%% of pairs move the window\n", (unsigned long long)al, rows,
 +               100.0 * (double)(moves - m0) / (double)(pairs - p0));
 +    }
-+    printf("joint place: %llu pairs, %llu moves, %llu refused (%llu of them fitting)\n", pairs, moves, refused, fit_refused);
++    printf("joint place: %llu pairs, %llu moves, %llu refused (%llu of them fitting); rsx_fsw_holds checked on %llu\n",
++           pairs, moves, refused, fit_refused, holds_checked);
 +    CHECK(fit_refused == 0, "%llu pairs that fit a window were refused", fit_refused);
 +    { rsx_vsw_win w = { 0, 0 }; uint32_t a, b;
 +      CHECK(rsx_fsw_place(&w, 1, 0, 8, 4, 64, 4096, 1 << 20, 4096, &a, &b) < 0, "misaligned fragment slot accepted");

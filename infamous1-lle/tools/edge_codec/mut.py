@@ -5,7 +5,8 @@ port runs when INFAMOUS1_NATIVE_EDGE=1), builds each (only regions.o again, link
 t_codec.o from mk.sh) and runs `t_codec fuzz` on it. A mutant is caught when the fuzz reports a difference (or
 fails, or stops). One that is not caught is listed with its edit, to be read: an edit on a line no input reaches
 (a slow-path recomputation, a leave with nothing pending) or one that changes nothing. Scratch only; nothing in the
-tree is written. Niced. Example:
+tree is written. Niced. T_APPROX=1 (with a built dir from T_APPROX=1 mk.sh) and T_CODEC_FPCR=rn|rzfz pick the float
+model and the FPCR the fuzz runs under. Example:
   python3 mut.py work/st1 work/o1 ../../spu/jobmods/jobmod_2e6aac472eee_ec2c0.bin 40 1 1500 [--cover show.txt]"""
 import os, random, re, subprocess, sys, tempfile
 from pathlib import Path
@@ -26,6 +27,8 @@ if "--cover" in sys.argv:
 src = (stage / "regions.c").read_text().split("\n")
 FL = ("-O2 -DNDEBUG -std=gnu17 -arch arm64 -w -fno-strict-aliasing -fwrapv -frounding-math -ffp-contract=off "
       "-DSPU_REGIONS_NEON").split()
+if os.environ.get("T_APPROX") == "1":       # as mk.sh: the built dir must come from T_APPROX=1 sh mk.sh too
+    FL.append("-DSPU_APPROX_FLOAT")
 INC = ["-I%s" % (R / "ps3recomp-fork/runtime/spu"), "-I%s" % (R / "ps3recomp-fork/include"), "-I%s" % stage]
 # the lines of the merged functions, outside their slow paths (SPR_SLOW blocks are reached only by odd floats)
 lines, inmerged, slow = [], False, 0
@@ -77,6 +80,12 @@ def written_back(s):     # a register written back to ctx: another value
 def sel(s):              # the two sides of a select swapped
     m = re.search(r"spr_sel([bw])\((\w+), (\w+), ", s)
     return s[:m.start()] + "spr_sel%s(%s, %s, " % (m.group(1), m.group(3), m.group(2)) + s[m.end():] if m and m.group(2) != m.group(3) else None
+@op
+def lean_exact(s):       # a lifted-model float op back in the regions' exact model (the device bug of xv951)
+    m = re.search(r"spr_v\(spu_(fa|fs|fm|fma|fms|fnms)_lean\((.*)\)\);", s)
+    if not m: return None
+    args = re.sub(r"spr_u\((\w+)\)", r"\1", m.group(2))
+    return s[:m.start()] + "spr_%s(%s);" % (m.group(1), args) + s[m.end():]
 caught = alive = broken = 0
 work = Path(tempfile.mkdtemp(prefix="edge_codec_mut_", dir=os.environ.get("TMPDIR", "/tmp")))
 tries = 0

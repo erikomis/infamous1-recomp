@@ -70,6 +70,19 @@
  * One line at the first call says the mode: "[native-edge] ...". No such
  * line: the wrapper is not in the build.
  *
+ * Float model: ONLY UNDER SPU_FLOAT_RZ=1. The old way runs part of each
+ * codec as regions (the SPU's truncation, exact) and the loop pieces as
+ * lifted code, whose spu_*_lean helpers in the Android build
+ * (PORT_SPU_APPROX_FLOAT=ON) round to nearest when FPCR does (SPU_FLOAT_RZ
+ * unset) and are exact under SPU_FLOAT_RZ=1's FPCR (toward zero + flush to
+ * zero). The merged function is the regions' model throughout: the same bits
+ * as the old way only in the second case (device: xv951 without it, 45% of
+ * checks one bit off; ev961 with it, 1,039,357 checks, 0 differences). So a
+ * call whose caller is not in that mode (csr) runs the old way, counted as a
+ * fallback, with one line in the log. (Matching round to nearest as well
+ * means a switch of FPCR around the loop pieces' float ops each turn, which
+ * the host test measured at x0.4-0.5 of the old way: not done.)
+ *
  * Local store and registers only: no DMA, no channel, no call out of the
  * codec, so PS3_SPURT's mfc_fence_ok (spu_context.h) stays as it was, which
  * its definition allows (only the context's registers and local store were
@@ -176,8 +189,9 @@ static __attribute__((cold, noinline)) int ecdc_mode_init(void)
     if (__atomic_compare_exchange_n(&s_ecdc_mode, &was, m, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
         static const char* const names[] = { "off (regions + lifted loops)", "on (one host function a call)",
                                              "check (host function, then the old way, whose result is kept)", "on, with counters" };
-        fprintf(stderr, "[native-edge] vertex attribute codecs of jobmod_2e6aac472eee (5 decoders, 5 encoders): %s%s\n",
-                names[m & ECDC_MODE_MASK], (m & ECDC_CAPTURE) ? ", capturing inputs" : "");
+        fprintf(stderr, "[native-edge] vertex attribute codecs of jobmod_2e6aac472eee (5 decoders, 5 encoders): %s%s%s\n",
+                names[m & ECDC_MODE_MASK], (m & ECDC_CAPTURE) ? ", capturing inputs" : "",
+                (m & ECDC_MODE_MASK) ? "; runs only under SPU_FLOAT_RZ=1, else the old way" : "");
         s_ecdc_last_ns = ecdc_now_ns();
         if ((m & ECDC_MODE_MASK) >= ECDC_CHECK || (m & ECDC_CAPTURE)) atexit(ecdc_stats_atexit);
     }
@@ -190,6 +204,15 @@ void inf1_spu_edge_codec_set_mode(int m)
 }
 uint64_t inf1_spu_edge_codec_mismatches(void) { return __atomic_load_n(&s_ecdc_st.mismatch, __ATOMIC_RELAXED); }
 uint64_t inf1_spu_edge_codec_native_calls(void) { return __atomic_load_n(&s_ecdc_st.native, __ATOMIC_RELAXED) + s_ecdc_tl_native; }
+
+static __attribute__((cold, noinline)) void ecdc_rn_fallback(void)
+{
+    static int said;
+    ECDC_ST(fallback);
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[native-edge] SPU float in round to nearest (SPU_FLOAT_RZ unset): the codecs run the old way "
+                        "(the lifted loops round to nearest there; set SPU_FLOAT_RZ=1)\n");
+}
 
 /* a record of the capture file: "ECDC", the root, 128 registers (16 bytes each, words in host order), local store */
 static __attribute__((cold, noinline)) void ecdc_capture(const spu_context* ctx, const uint8_t* ls, uint32_t root)
@@ -284,6 +307,8 @@ static inline __attribute__((always_inline)) uint32_t inf1_spu_edge_codec(spu_co
     int m = s_ecdc_mode;
     if (ECDC_UNLIKELY(m < 0)) m = ecdc_mode_init();
     if (__builtin_expect(m == ECDC_OFF, 1)) return chain(ctx, ls, csr);
+    /* the same bits as the old way only under SPU_FLOAT_RZ=1 (csr: the caller's FPCR, toward zero + flush to zero) */
+    if (ECDC_UNLIKELY((csr & SPR_CSR_FIELDS) != (SPR_CSR_RZ & SPR_CSR_FIELDS))) { ecdc_rn_fallback(); return chain(ctx, ls, csr); }
     if (m & ECDC_CAPTURE) {
         static uint32_t n;
         if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) % s_ecdc_cap_every == 0) ecdc_capture(ctx, ls, s_ecdc_roots[idx]);

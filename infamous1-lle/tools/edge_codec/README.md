@@ -85,6 +85,30 @@ Related variables:
 
 This knob is not the same as `INFAMOUS1_EDGE_NATIVE`, the skinning knob.
 
+**Only under `SPU_FLOAT_RZ=1`.** With the knob on, a call whose caller is not
+in that mode (FPCR toward zero + flush to zero) runs the old way. It counts as
+a fallback, and one line goes to the log.
+
+The reason is the float model. The old way runs part of each codec as regions
+and the loop pieces as lifted code:
+
+- Regions use the SPU's truncation, exactly.
+- The lifted code uses the `spu_*_lean` helpers. The Android build has
+  `PORT_SPU_APPROX_FLOAT=ON`, so under round to nearest these round to
+  nearest; under `SPU_FLOAT_RZ=1`'s FPCR they are exact.
+
+The merged function uses the regions' model throughout, so it gives the old
+way's bits only under `SPU_FLOAT_RZ=1`. On the device:
+
+- xv951, without `SPU_FLOAT_RZ`: 415,534 of 906,238 checks were one bit off
+  (codecs `0x9E40`, `0x6300`).
+- ev961, with `SPU_FLOAT_RZ=1`: 1,039,357 checks, 0 differences.
+
+Matching round to nearest as well was built and tested (bit-exact in all
+four host configurations). It needs an FPCR switch around the loop pieces'
+float ops every turn, and that made the codecs x0.4-0.5 of the old way's
+speed, so it was not kept.
+
 The codecs touch local store only. They do no DMA and use no channels, so the
 spurt v2 fence skip (`ctx->mfc_fence_ok`) does not concern them.
 
@@ -102,9 +126,25 @@ W/o1/t_codec bench <bin> 100
 python3 mut.py W/st1 W/o1 <bin> 60 1 1500    # mutation check of the harness
 ```
 
-The fuzz compares three ways on every case: the lifted code with the exact
-helpers, the old way (the root's region, then the lifted pieces through the
-trampolines), and the merged function. It leaves out cases that never end on
+The device's conditions:
+
+- `T_APPROX=1 sh mk.sh ...` builds the lifted reference with
+  `SPU_APPROX_FLOAT`, as the Android build does.
+- `T_CODEC_FPCR=rzfz` runs with FPCR as `SPU_FLOAT_RZ=1` sets it, toward zero
+  plus flush to zero. `rn`, the default, is round to nearest.
+- The combination that matters is `T_APPROX=1` + `T_CODEC_FPCR=rzfz`.
+- `T_APPROX=1` + `rn` shows the xv951 differences: about 45% of cases, the
+  same share as on the device.
+- `mut.py` takes the same two variables.
+
+The fuzz compares three ways on every case: the codec as the game runs it
+with the knob off (the lifted code with the lifter's own helpers; a function
+with a region runs the region, as its hook does), the old way through the
+trampolines, and the merged function. The regions and the merged function
+get the caller's mode as `csr`, as a hook passes it. (Before 2026-12-27 the
+reference used the exact helpers and ran everything after the first lifted
+piece as lifted code. That is right only for the exact build, and is why
+the host missed xv951.) It leaves out cases that never end on
 the reference. It also leaves out cases whose reference stores over the
 module image: on any SPU such a stream would overwrite the job's own code.
 Every region folds the module's tables into constants, so such cases cannot
@@ -155,7 +195,21 @@ be compared.
 
 ### Speed (`t_codec bench`)
 
-The merged function is x1.5-5.1 faster than the old way per call (x2-4 at
-64-256 vertices). The old way here pays only for the trampoline. In the game
-each turn also goes through the dispatcher (`spu_indirect_branch`, the hook,
-the per-hop work), so the gain there is larger.
+Device conditions (`T_APPROX=1`, `T_CODEC_FPCR=rzfz`), against the faithful
+old way, per call at 64 / 1024 vertices:
+
+| Codecs | Speed-up |
+|---|---|
+| decode F32 | x4.3-5.0 |
+| decode F16 | x3.0 |
+| decode U8 | x1.7-1.9 |
+| decode S16, decode X11Y11Z10 | x1.4-1.5 |
+| encoders | x1.4-2.5 |
+
+The old way here pays only for the trampoline. In the game each turn also
+goes through the dispatcher (`spu_indirect_branch`, the hook, the per-hop
+work), so the gain there should be larger.
+
+The x1.5-5.1 figures given earlier were measured against the exact-helper
+reference, which is slower than the game's lifted code, so they were too
+high.

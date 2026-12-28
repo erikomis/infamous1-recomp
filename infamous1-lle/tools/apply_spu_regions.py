@@ -44,7 +44,9 @@ NATIVE part that needs the merged functions is left out with a note.
 
 MERGE_COND: more groups of the same kind whose pieces leave through `binz $rc, $rt` (a conditional return through a
 register), which only a toolkit with MERGE_COND_LEAVE in spu_regions.py compiles; with an older toolkit they are
-left out, and so is the NATIVE codec part (tools/edge_codec/README.md).
+left out, and so is the NATIVE codec part (tools/edge_codec/README.md). Their merged functions are the regions'
+float model throughout, which is the lifted loops' only under SPU_FLOAT_RZ=1: spu_hle_edge_codec.h runs them only
+then.
 
 --only NAME (a substring of a job module's name): just that module, e.g. after a change to NATIVE or MERGE.
 """

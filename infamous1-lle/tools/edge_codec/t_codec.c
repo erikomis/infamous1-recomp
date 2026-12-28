@@ -21,9 +21,9 @@
 #include <time.h>
 #include "spu_context.h"
 
-uint32_t t_chain(spu_context* ctx, uint32_t root);
+uint32_t t_chain(spu_context* ctx, uint32_t root, uint32_t csr);
 uint32_t t_wrapped(spu_context* ctx, uint32_t root, uint32_t csr);
-uint32_t t_merged(spu_context* ctx, uint32_t root);
+uint32_t t_merged(spu_context* ctx, uint32_t root, uint32_t csr);   /* csr: the caller's mode, as a hook passes it */
 int t_merged_ok(spu_context* ctx, uint32_t root);
 uint32_t t_rz(int on);
 void t_lifted_tail(spu_context* ctx);
@@ -201,11 +201,11 @@ static int run(spu_context* c, uint32_t root, int how)
 {
     c->tramp_fn = NULL;
     const uint32_t csr = t_rz(1);
-    if (how == 1) (void)t_merged(c, root);
+    if (how == 1) (void)t_merged(c, root, csr);
     else {
         /* the wrapper off (or falling back) leaves like the root's region: a lifted piece pending, which the game's
          * dispatcher runs next; the drain here does the same to the codec's end */
-        if (how == 2) (void)t_wrapped(c, root, csr); else (void)t_chain(c, root);
+        if (how == 2) (void)t_wrapped(c, root, csr); else (void)t_chain(c, root, csr);
         while (c->tramp_fn && inside((uint32_t)c->pc)) {
             void (*f)(spu_context*) = c->tramp_fn;
             c->tramp_fn = NULL;
@@ -222,6 +222,23 @@ int main(int argc, char** argv)
     uint8_t *l0, *la, *lb, *lc;
     spu_context *c0 = mkctx(&l0), *ca = mkctx(&la), *cb = mkctx(&lb), *cc = mkctx(&lc);
     signal(SIGALRM, on_alarm);
+    /* T_CODEC_FPCR=rzfz: the thread runs SPU code as the device does with SPU_FLOAT_RZ=1 (spu_channels.c: FPCR round
+     * toward zero + flush to zero while an SPU runs); default: round to nearest, as the device without it. The lifted
+     * code's helpers pick their forms from FPCR, and the regions get it as csr */
+    {
+        const char* m = getenv("T_CODEC_FPCR");
+        uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+        if (m && !strcmp(m, "rzfz")) { v |= 0x01C00000ull; __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
+        else if (m && strcmp(m, "rn")) { fprintf(stderr, "T_CODEC_FPCR=%s: rn or rzfz\n", m); return 2; }
+        __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+        fprintf(stderr, "t_codec: FPCR 0x%llX (%s)%s\n", (unsigned long long)v, (v & 0x01C00000ull) == 0x01C00000ull ? "toward zero, flush to zero: SPU_FLOAT_RZ=1" : "round to nearest",
+#if defined(SPU_APPROX_FLOAT)
+                ", lifted float approximate (PORT_SPU_APPROX_FLOAT=ON)"
+#else
+                ", lifted float exact"
+#endif
+        );
+    }
     if (!strcmp(argv[1], "replay")) {
         FILE* cf = fopen(argv[2], "rb"); if (!cf) { perror(argv[2]); return 2; }
         const int reps = argc > 3 ? atoi(argv[3]) : 200;
