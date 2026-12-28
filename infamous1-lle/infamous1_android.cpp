@@ -1100,6 +1100,7 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    them 23.0/23.0 fps, 5.67/5.62 cores, skin ~42 C -- more heat, no fps. */
     set_default("PS3_SPU_OVL_LINE", "1");
     set_default("PS3_SPU_MFC_LEAN", "1");
+    set_default("PS3_SPU_GET_FENCE_LD", "1");
     set_default("SPU_FLOAT_RZ", "1");
     /*  - PPU main-thread fast paths (8658eb5: ICALL_FAST + 32 KB front cache,
      *    PRX_MEMO, PROF_LAZY, GCM_PUMP_PEEK; ~1.0-1.4 ms/frame) + event-based
