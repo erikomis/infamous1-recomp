@@ -212,6 +212,30 @@ CULL_I uint32_t cull_first4(const V p[4], V minw, V maxw, const int slow)
     }
     return spr_w0(any);
 }
+CULL_I uint32_t cull_first4_fast(const V p[4], V minw, V maxw)
+{
+    const float32x4_t p0 = vreinterpretq_f32_u32(p[0]), p1 = vreinterpretq_f32_u32(p[1]);
+    const float32x4_t p2 = vreinterpretq_f32_u32(p[2]), p3 = vreinterpretq_f32_u32(p[3]);
+    /* 4x4 transpose: test all four frustum planes in parallel (one lane per plane). */
+    const float32x4_t t0 = vtrn1q_f32(p0, p1), t1 = vtrn2q_f32(p0, p1);
+    const float32x4_t t2 = vtrn1q_f32(p2, p3), t3 = vtrn2q_f32(p2, p3);
+    const float32x4_t px = vreinterpretq_f32_u64(vtrn1q_u64(vreinterpretq_u64_f32(t0), vreinterpretq_u64_f32(t2)));
+    const float32x4_t py = vreinterpretq_f32_u64(vtrn1q_u64(vreinterpretq_u64_f32(t1), vreinterpretq_u64_f32(t3)));
+    const float32x4_t pz = vreinterpretq_f32_u64(vtrn2q_u64(vreinterpretq_u64_f32(t0), vreinterpretq_u64_f32(t2)));
+    const float32x4_t pw = vreinterpretq_f32_u64(vtrn2q_u64(vreinterpretq_u64_f32(t1), vreinterpretq_u64_f32(t3)));
+    const float32x4_t fmin = vreinterpretq_f32_u32(minw), fmax = vreinterpretq_f32_u32(maxw);
+    const float32x4_t ax = vmulq_laneq_f32(px, fmin, 0), bx = vmulq_laneq_f32(px, fmax, 0);
+    const float32x4_t ay = vmulq_laneq_f32(py, fmin, 1), by = vmulq_laneq_f32(py, fmax, 1);
+    const float32x4_t az = vmulq_laneq_f32(pz, fmin, 2), bz = vmulq_laneq_f32(pz, fmax, 2);
+    const float32x4_t mx = vbslq_f32(vcgtq_f32(ax, bx), ax, bx);
+    const float32x4_t my = vbslq_f32(vcgtq_f32(ay, by), ay, by);
+    const float32x4_t mz = vbslq_f32(vcgtq_f32(az, bz), az, bz);
+    float32x4_t s = vaddq_f32(mx, my);
+    __asm__("" : "+w"(s));
+    s = vaddq_f32(s, mz);
+    __asm__("" : "+w"(s));
+    return vmaxvq_u32(vcgtq_f32(pw, s));
+}
 static __attribute__((noinline, cold)) uint32_t cull_first4_slow(const V p[4], V minw, V maxw) { return cull_first4(p, minw, maxw, 1); }
 
 /* ---- 0x4778: one node of the loop (0x4960-0x4A08) ----
@@ -307,11 +331,14 @@ typedef struct { V p[4]; V minw, maxw; uint32_t n4, stk; } cull_in;
 CULL_I uint32_t cull_4778_body(uint8_t* ls, const cull_in* in, const int slow, const int stats, uint32_t* hw)
 {
     uint32_t any;
-    if (!slow && CULL_UNLIKELY(cull_maxmag(spr_max(spr_max(spr_abs(in->p[0]), spr_abs(in->p[1])), spr_max(spr_abs(in->p[2]), spr_abs(in->p[3])))) >= CULL_LIM_PLANE)) {
+    if (slow) {
+        any = cull_first4_slow(in->p, in->minw, in->maxw);
+    } else if (CULL_UNLIKELY(vmaxvq_u32(spr_max(spr_max(vshlq_n_u32(in->p[0], 1), vshlq_n_u32(in->p[1], 1)),
+                                                spr_max(vshlq_n_u32(in->p[2], 1), vshlq_n_u32(in->p[3], 1)))) >= CULL_LIM_PLANE)) {
         if (stats) CULL_ST(first4_slow);
         any = cull_first4_slow(in->p, in->minw, in->maxw);
     } else
-        any = cull_first4(in->p, in->minw, in->maxw, slow);
+        any = cull_first4_fast(in->p, in->minw, in->maxw);
     if (any) return 0;                                              /* 0x4918 */
     return cull_walk(ls, in->n4, in->minw, in->maxw, in->stk, slow, stats, hw);
 }
