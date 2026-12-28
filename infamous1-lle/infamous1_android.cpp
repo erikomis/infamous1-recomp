@@ -1004,6 +1004,12 @@ void infamous1_android_setup(int* argc, char*** argv)
     set_default("VK_FS_WINDOW", "1");
     set_default("VK_TEX_TABLE", "1");
     set_default("VK_MDI", "1");
+    /*  - Bindless texture table (8a4c7b3): one update-after-bind set, the
+     *    per-draw texture indices ride with the pixel-constant block, so a
+     *    texture change rebinds nothing. tv981: 2.98M draws checked against
+     *    the classic set, 0 bad; ABBA t981/t982 21.8/23.3 vs n981/n982
+     *    21.7/21.6 fps, fewer cores; mean multi-draw run 7.0 -> 8.9. */
+    set_default("VK_TEX_TABLE", "1");
     /*  - SPU native Edge kernels (skinning + vertex-attribute codecs:
      *    1.5-5.1x/call, 320k fuzz 0 mismatches) and spurt v2 / DMA / OVL
      *    runtime fast paths (2112/0 tests, -25% GET+PUT). */
