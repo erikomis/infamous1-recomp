@@ -310,6 +310,35 @@ static std::atomic<bool> s_place_ready{false};
 static bool s_have_rsx_cpus, s_have_spu_cpus, s_have_audio_spu_cpus;
 static int s_audio_spu = -1;
 
+/* INFAMOUS1_SPU_PLACE_TID=1 (default 0 = as before). inFAMOUS runs two SPU
+ * thread groups: 0x1000, the five WWS job workers (the visibility, e8de and
+ * Edge jobs the main thread waits on every frame), and 0x1001, one thread
+ * (the audio tasks and background jobs). Both have a slot 0, and s_spu_tid[]
+ * is indexed by slot, so the second group's slot 0 overwrote the first's:
+ * the placer then no longer knew job worker 0 as an SPU thread and gave it
+ * the default set, the slow cores included (p991: 58% of its samples on the
+ * two 2.0 GHz cores; p9d1: 49%, beside the audio thread -- with
+ * INFAMOUS1_AUDIO_SPU=0 both slot-0 threads were "audio"). With this knob
+ * every SPU thread is known by its thread id, and INFAMOUS1_AUDIO_SPU=n names
+ * slot n of a LATER group only: a thread whose slot an earlier SPU thread
+ * already had (group 0x1001's, here); the earlier one is put back on
+ * INFAMOUS1_SPU_CPUS at that moment. Scheduling only: what any thread
+ * computes is unchanged. */
+enum { I1_MAX_SPU_TIDS = 32 };
+static std::atomic<int> s_spu_place_tid{-1};
+static std::atomic<int> s_spu_all_tid[I1_MAX_SPU_TIDS], s_spu_all_slot[I1_MAX_SPU_TIDS];
+static std::atomic<int> s_spu_all_n{0}, s_audio_spu_tid{0};
+static bool spu_place_tid_on(void)
+{
+    int v = s_spu_place_tid.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("INFAMOUS1_SPU_PLACE_TID");
+        v = (e && *e == '1') ? 1 : 0;
+        s_spu_place_tid.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 static void nice_self(const char* knob)
 {
     const char* e = getenv(knob);
@@ -330,6 +359,19 @@ static const cpu_set_t* place_special(int tid, const char** what)
     if (tid == s_rsx_tid.load(std::memory_order_relaxed)) {
         *what = "rsx fifo";
         return s_have_rsx_cpus ? &s_rsx_cpus : nullptr;
+    }
+    if (spu_place_tid_on()) {                           /* INFAMOUS1_SPU_PLACE_TID (above) */
+        int n = s_spu_all_n.load(std::memory_order_acquire);
+        if (n > I1_MAX_SPU_TIDS) n = I1_MAX_SPU_TIDS;
+        for (int k = 0; k < n; k++) {
+            if (tid != s_spu_all_tid[k].load(std::memory_order_relaxed)) continue;
+            if (tid == s_audio_spu_tid.load(std::memory_order_relaxed) && s_have_audio_spu_cpus) {
+                *what = "audio spu"; return &s_audio_spu_cpus;
+            }
+            *what = "spu";
+            return s_have_spu_cpus ? &s_spu_cpus : nullptr;
+        }
+        return nullptr;
     }
     for (int i = 0; i < I1_MAX_SPU; i++) {
         if (tid != s_spu_tid[i].load(std::memory_order_relaxed)) continue;
@@ -374,7 +416,32 @@ extern "C" void ps3_android_spu_thread_started(uint32_t index)
     char name[16];
     snprintf(name, sizeof name, "spu %u", index);
     prctl(PR_SET_NAME, name, 0, 0, 0);
-    if (index < I1_MAX_SPU) s_spu_tid[index] = tid;
+    if (spu_place_tid_on()) {                           /* INFAMOUS1_SPU_PLACE_TID */
+        /* a group's threads start at once: the look and the record, as one */
+        static std::atomic<int> s_reg_lock{0};
+        while (s_reg_lock.exchange(1, std::memory_order_acquire)) sched_yield();
+        bool later = false;                             /* an earlier SPU thread had this slot */
+        int n = s_spu_all_n.load(std::memory_order_acquire);
+        if (n > I1_MAX_SPU_TIDS) n = I1_MAX_SPU_TIDS;
+        for (int k = 0; k < n; k++) later |= s_spu_all_slot[k].load(std::memory_order_relaxed) == (int)index;
+        if (later && (int)index == s_audio_spu) s_audio_spu_tid.store(tid, std::memory_order_relaxed);
+        if (n < I1_MAX_SPU_TIDS) {
+            s_spu_all_tid[n].store(tid, std::memory_order_relaxed);
+            s_spu_all_slot[n].store((int)index, std::memory_order_relaxed);
+            s_spu_all_n.store(n + 1, std::memory_order_release);
+        }
+        s_reg_lock.store(0, std::memory_order_release);
+        if (later && (int)index == s_audio_spu) {
+            /* the earlier thread(s) of this slot are job workers: back on the SPU set */
+            for (int k = 0; k < n && s_have_spu_cpus; k++) {
+                const int et = s_spu_all_tid[k].load(std::memory_order_relaxed);
+                if (et > 0 && s_spu_all_slot[k].load(std::memory_order_relaxed) == (int)index &&
+                    sched_setaffinity(et, sizeof s_spu_cpus, &s_spu_cpus) == 0)
+                    fprintf(stderr, "[android] thread placement: %d 'spu' -> %d core(s) (slot %u of an earlier group, INFAMOUS1_SPU_PLACE_TID)\n",
+                            et, CPU_COUNT(&s_spu_cpus), index);
+            }
+        }
+    } else if (index < I1_MAX_SPU) s_spu_tid[index] = tid;
     nice_self("INFAMOUS1_SPU_NICE");
     place_self();
     if (const char* e = getenv("INFAMOUS1_ADPF_SPU"); e && *e == '1')
