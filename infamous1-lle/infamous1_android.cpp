@@ -997,6 +997,7 @@ void infamous1_android_setup(int* argc, char*** argv)
     set_default("VK_AB_FRAME", "1");
     set_default("VK_VS_WINDOW", "1");
     set_default("VK_FS_WINDOW", "1");
+    set_default("VK_TEX_TABLE", "1");
     set_default("VK_MDI", "1");
     /*  - SPU native Edge kernels (skinning + vertex-attribute codecs:
      *    1.5-5.1x/call, 320k fuzz 0 mismatches) and spurt v2 / DMA / OVL
