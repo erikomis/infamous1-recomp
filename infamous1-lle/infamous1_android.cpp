@@ -986,12 +986,13 @@ void infamous1_android_setup(int* argc, char*** argv)
     set_default("VK_DRAW_BATCH_MAX", "16384");
     /*  - Asynchronous ring batching (VK_BATCH_RING=1, now compatible with
      *    VK_VS_WINDOW / VK_FS_WINDOW / VK_TEX_TABLE / VK_UB_PACK / VK_VB_BASE):
-     *    present hand-over submits without blocking on the last batch's fence
-     *    (was 4.0-4.4 ms/frame idle wait in game-last.log). 64 MB UBO ring
-     *    gives 32 MB per half so a full ~17 MB 10k-draw frame fits without a
-     *    mid-frame flush. VK_BATCH_RING=0 in env.txt turns it off. */
+     *    VK_BATCH_RING_DIV=4 + 96 MB UBO ring gives 4 independent 24 MB slices
+     *    (instead of 2 halves, which still hit 0.42 blocking ring waits / 4.28 ms
+     *    per frame at line 4916 in live tablet logs). VK_BATCH_RING=0 in env.txt
+     *    turns it off. */
     set_default("VK_BATCH_RING", "1");
-    set_default("VK_EB_UB_MB", "64");
+    set_default("VK_BATCH_RING_DIV", "4");
+    set_default("VK_EB_UB_MB", "96");
     /*  - the visibility job's two hot leaves in host code (bit-exact,
      *    29M calls checked in game); */
     set_default("INFAMOUS1_CULL_HLE", "1");
@@ -1069,6 +1070,9 @@ void infamous1_android_setup(int* argc, char*** argv)
     set_default("PS3RECOMP_ENG_SURF_MRU", "1");
     set_default("PS3RECOMP_ENG_STATE_MEMO", "1");
     set_default("PS3RECOMP_ENG_SAME_DRAW", "1");
+    /*  - Next-draw software prefetch chain for sink_end (#7) & eng_vc_probe (#8):
+     *    pure PRFM hint, warms index/vertex lines ~3 us ahead of the next draw. */
+    set_default("PS3RECOMP_ENG_PF_CHAIN", "1");
     /*  - Vulkan backend per-draw memos (864cd45: 36/36 configs, -12..15%
      *    ns/draw), vertex-buffer base offset, framebuffer cache, image pool,
      *    and GPU-driven VS/FS constant windows + multi-draw indirect
