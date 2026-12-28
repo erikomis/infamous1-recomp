@@ -926,6 +926,11 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    (o70m/s70m), on "prime" alone 20.8 but at 5.45 cores (r70m); */
     set_default("INFAMOUS1_SPU_CPUS", "noslow");
     set_default("INFAMOUS1_RSX_CPUS", "fast");
+    /*  - SPU worker 0 runs audio only (~66% of a core in p62xm): move it to
+     *    the two otherwise-idle 2.0 GHz slow cores so the four critical-path
+     *    SPU workers (cull/Edge/anim) and RSX thread do not contend with it
+     *    on the fast mid cores (INFAMOUS1_AUDIO_SPU=-1 in env.txt = off). */
+    set_default("INFAMOUS1_AUDIO_SPU", "0");
     /*  - nap in the PPU spin waits instead of burning the core: same or more
      *    fps with less CPU, so less heat and less throttling. */
     set_default("PPU_SPIN_NAP_US", "50");
@@ -1013,6 +1018,10 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    futex wait on SPU completion counters. */
     set_default("PS3_PPU_LEAN", "1");
     set_default("PPU_WAIT_FUTEX", "1");
+    /*  - Under PPU_WAIT_FUTEX=1 (event-based SPU wake), spinning 50 us before
+     *    sleeping burned ~20% of the 3.2 GHz prime core (~39.5k sleeps/10s);
+     *    10 us still catches instant completions with ~5x less prime heat. */
+    set_default("PPU_SPIN_US", "10");
     /*  - 30 Hz surface frame-rate hint (lets the panel leave 120 Hz for
      *    thermal/power headroom) + 30 fps real-frame cap. */
     set_default("PS3_SURFACE_FPS", "30");
