@@ -13,6 +13,9 @@ Metal. Não é um emulador.
 explosão de abertura até o Cole no tutorial** ("Use the right stick to look up
 at the chopper"), a ~44 fps em Apple silicon em execuções headless. Ele é
 compilado a partir da sua própria cópia ([como](#compilando-a-partir-do-código)).
+Uma build **Android** experimental (arm64, Vulkan) roda o mesmo jogo num
+tablet Snapdragon, dos menus ao mundo aberto, em 720p e cerca de 21-22 fps
+andando pela cidade ([Android](#android-experimental)).
 
 | | |
 | --- | --- |
@@ -27,8 +30,8 @@ Entertainment, desenvolvido pela Sucker Punch Productions; mostrado só para
 documentar o port.</sub>
 
 > [!WARNING]
-> **Alpha inicial.** O jogo roda do boot até o tutorial do prólogo, só em macOS
-> com Apple silicon. A campanha completa e sessões longas não foram validadas.
+> **Alpha inicial.** O jogo roda do boot até o tutorial do prólogo em macOS
+> com Apple silicon, e de forma experimental num tablet Android. A campanha completa e sessões longas não foram validadas.
 > O que falta está em [ROADMAP.pt-BR.md](ROADMAP.pt-BR.md).
 
 > **Este repositório não contém dados do jogo, firmware, chaves da Sony nem
@@ -58,6 +61,8 @@ atualizado quando mudar o estado do projeto, a versão do jogo suportada ou as p
 | Tela inicial 3D ("Press the Start Button") | ✅ |
 | Novo jogo → explosão de abertura → Cole no tutorial | ✅ |
 | Desempenho | ✅ ~44 fps no menu e nas cutscenes, headless, em Apple silicon (o console mirava 30). O fps em gameplay ainda será medido com `tools/profile_run.sh` |
+| Android (arm64, Vulkan), experimental | 🧪 dos menus ao mundo num Lenovo TB390FU (Snapdragon 8s Gen 4, Adreno 825). Em 720p, distância de desenho 0,9: de 9,5 para uma mediana de cerca de 21-22 fps andando pela cidade, mesma imagem (conferida por vídeo). Ainda não chega a 30 fps, e o chip fica no teto de 105 °C |
+| Geração de quadros (ZeroFG), Android | 🧪 `PS3_FRAMEGEN=1`, desligada por padrão: cerca de 28-31 fps exibidos a partir de 15-20 quadros reais, 1,2-1,8 ms de GPU por quadro gerado; um quadro borrado num corte de câmera em um minuto de jogo |
 | Filtragem anisotrópica até 16× | ✅ verificada neste jogo |
 | Resolução interna, MetalFX, FXAA/SMAA, nitidez, cor | 🧪 pelo runtime compartilhado e pelo launcher, opções mapeadas; sem A/B visual por combinação ainda |
 | Controle, teclado e mouse, vibração | 🧪 adaptados no launcher, bindings testados; nem todas as combinações de dispositivos |
@@ -68,7 +73,7 @@ atualizado quando mudar o estado do projeto, a versão do jogo suportada ou as p
 | Rebuild a partir da sua cópia num comando (`rebuild.py`) | ✅ verificado a partir de uma instalação limpa: lifts idênticos ao build testado, boota até o tutorial |
 | O app: assistente de instalação / rebuild | 🧪 religado, sobre o `rebuild.py` portado; ainda não testado clicando no app |
 | O app se atualiza sozinho | ⏳ desativado nesta distribuição |
-| Iluminação e SSAO na GPU (o ganho de velocidade do inFAMOUS 2) | ⏳ exige trabalho próprio deste jogo, veja o roadmap |
+| Iluminação e SSAO na GPU (o ganho de velocidade do inFAMOUS 2) | ➖ não se aplica: o inFAMOUS 1 não tem job SPU de iluminação nem de SSAO (perfil de 2026-12-22); o trabalho de velocidade foi para os caminhos de SPU, PPU e RSX |
 | Ultrawide com câmera e HUD corrigidos | ⏳ pendente, opção oculta |
 | Jogo inteiro | ❓ ainda não jogado além do tutorial |
 | Linux e Windows | ⏳ planejado |
@@ -108,15 +113,19 @@ da do segundo jogo. Em português e inglês.
 
 A tela de **instalação/rebuild** roda o `infamous1-lle/tools/rebuild.py`
 (verificado pela linha de comando; a tela em si ainda não foi testada
-clicando). Ainda não habilitados neste jogo: iluminação e SSAO na GPU, remoção
-de passes de shader do inFAMOUS 2 por hash, correção de câmera/HUD ultrawide e
-a atualização automática. Veja [launcher/README.md](launcher/README.md).
+clicando). Ainda não habilitados neste jogo: remoção de passes de shader do
+inFAMOUS 2 por hash, correção de câmera/HUD ultrawide e a atualização
+automática (iluminação e SSAO na GPU não se aplicam: este jogo não tem esses
+jobs SPU). Veja [launcher/README.md](launcher/README.md).
 
 ## Problemas conhecidos
 
 - A campanha completa e sessões longas não estão validadas.
-- Iluminação e SSAO ainda rodam nos jobs SPU originais, o que custa fps; o job
-  que faz a iluminação está sendo identificado (candidato: image 209).
+- No Android o jogo ainda não está a 30 fps (cerca de 21-22 andando pela
+  cidade em 720p), e o tablet roda no teto térmico. Duas cadeias passam, cada
+  uma, do tempo de um quadro a 30 fps: a thread do RSX (o fluxo de draws para o
+  Vulkan) e a thread principal esperando seus jobs SPU (culling de
+  visibilidade, depois a geometria Edge).
 - Proporções ultrawide esticam o HUD: o patch de câmera é limitado ao hash do
   EBOOT do inFAMOUS 2.
 - Na primeira vez que o jogo mostra um efeito novo, o shader é traduzido na
@@ -129,8 +138,11 @@ a atualização automática. Veja [launcher/README.md](launcher/README.md).
 O que está sendo feito agora (detalhes em [ROADMAP.pt-BR.md](ROADMAP.pt-BR.md)):
 
 - **Jogar a história inteira**, além do tutorial, e corrigir o que aparecer.
-- **Iluminação e SSAO na GPU** para este jogo: achar o job de iluminação,
-  mapear buffers e sinais, comparar com os shaders Metal do inFAMOUS 2.
+- **Android a 720p e 30 fps constantes, sem esquentar**, com a mesma imagem:
+  menos CPU por draw na thread do RSX (multi-draw indireto, janelas de
+  constantes, uma tabela de texturas bindless) e menos espera entre a thread
+  principal e seus jobs SPU. A geração de quadros fica como opção, não como a
+  solução.
 - **Correções dos problemas do jogo original** (quedas de fps, aliasing, pop-in,
   câmera, escalada, combate, IA, checkpoints, texturas): os de imagem e
   velocidade saem das alavancas do runtime, os de lógica exigem patches no
@@ -192,6 +204,24 @@ O CI (`.github/workflows/`) compila o launcher para macOS, Windows e Linux e
 confere as ferramentas Python e shell a cada mudança; nenhum dado do jogo é
 usado. As releases levam só os arquivos do macOS: as builds de Windows e Linux
 só conferem que o launcher ainda compila lá, não são para instalar.
+
+### Android (experimental)
+
+O APK é feito no Mac a partir do mesmo código traduzido; ele não leva dados
+do jogo nem chaves, e o `push_data.sh` copia a sua própria instalação para o
+aparelho via adb. A partir de `infamous1-lle/`:
+
+```sh
+android/build.sh                  # build/android/port/libmain.so (+ libSDL2.so)
+android/package_apk.sh --install  # APK assinado com a chave de debug, instalado via adb
+android/push_data.sh              # o jogo, dev_flash, uma CÓPIA dos saves
+```
+
+O que é preciso, o aparelho em que foi medido, as chaves de ajuste e todas as
+medições estão em
+[infamous1-lle/notes/android/README.md](infamous1-lle/notes/android/README.md).
+Os padrões do Android ficam em `infamous1-lle/infamous1_android.cpp`; qualquer
+um deles muda com uma linha no `env.txt` do app.
 
 ## Jogando pelo terminal
 

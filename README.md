@@ -13,6 +13,9 @@ graphics on Metal. It is not an emulator.
 and gets through the opening explosion to Cole in the tutorial** ("Use the
 right stick to look up at the chopper"), at ~44 fps on Apple silicon in
 headless runs. It is built from your own copy ([how](#building-from-source)).
+An experimental **Android** build (arm64, Vulkan) runs the same game on a
+Snapdragon tablet, from the menus into the open world, at 720p and about
+21-22 fps walking in the city ([Android](#android-experimental)).
 
 | | |
 | --- | --- |
@@ -26,8 +29,8 @@ with `tools/capture.sh`. inFAMOUS © Sony Interactive Entertainment, developed
 by Sucker Punch Productions; shown only to document the port.</sub>
 
 > [!WARNING]
-> **Early alpha.** The game runs from boot to the prologue tutorial, only on
-> Apple silicon macOS. The full campaign and long sessions have not been
+> **Early alpha.** The game runs from boot to the prologue tutorial on Apple
+> silicon macOS, and experimentally on one Android tablet. The full campaign and long sessions have not been
 > validated. What is missing is in [ROADMAP.md](ROADMAP.md).
 
 > **This repository contains no game data, no firmware, no Sony keys and
@@ -57,6 +60,8 @@ updated when the project status, supported game version or target platforms chan
 | 3D title screen ("Press the Start Button") | ✅ |
 | New game → opening explosion → Cole in the tutorial | ✅ |
 | Performance | ✅ ~44 fps in the menu and cutscenes, headless, on Apple silicon (the console aimed at 30). Gameplay fps still to measure with `tools/profile_run.sh` |
+| Android (arm64, Vulkan), experimental | 🧪 menus into the world on a Lenovo TB390FU (Snapdragon 8s Gen 4, Adreno 825). At 720p, draw distance 0.9: from 9.5 to a median of about 21-22 fps walking in the city, same image (checked by video). Not 30 fps yet, and the chip sits at its 105 °C ceiling |
+| Frame generation (ZeroFG), Android | 🧪 `PS3_FRAMEGEN=1`, off by default: about 28-31 fps shown from 15-20 real frames, 1.2-1.8 ms of GPU per generated frame; one smeared frame over a camera cut in a minute of play |
 | Anisotropic filtering up to 16× | ✅ checked on this game |
 | Internal resolution, MetalFX, FXAA/SMAA, sharpening, colour | 🧪 through the shared runtime and the launcher, options mapped; no visual A/B per combination yet |
 | Controller, keyboard and mouse, rumble | 🧪 adapted in the launcher, bindings tested; not every device combination |
@@ -67,7 +72,7 @@ updated when the project status, supported game version or target platforms chan
 | Rebuild from your copy in one command (`rebuild.py`) | ✅ checked from a clean install: lifts identical to the tested build, boots to the tutorial |
 | The app: install / rebuild wizard | 🧪 turned on again, on top of the ported `rebuild.py`; not clicked through in the app yet |
 | The app updates itself | ⏳ disabled in this distribution |
-| GPU lighting and SSAO (the inFAMOUS 2 speed-up) | ⏳ needs this game's own work, see the roadmap |
+| GPU lighting and SSAO (the inFAMOUS 2 speed-up) | ➖ does not apply: inFAMOUS 1 has no SPU lighting or SSAO job (profile of 2026-12-22); the speed work went into the SPU, PPU and RSX paths instead |
 | Ultrawide with fixed camera and HUD | ⏳ pending, option hidden |
 | Whole game | ❓ not played past the tutorial yet |
 | Linux and Windows | ⏳ planned |
@@ -107,15 +112,18 @@ second game's. English and Portuguese.
 
 The **install/rebuild** screen runs `infamous1-lle/tools/rebuild.py` (checked
 from the command line; the screen itself not yet clicked through). Not enabled
-for this game yet: GPU lighting and SSAO, removal of the inFAMOUS 2 shader
-passes by hash, ultrawide camera/HUD fix and the self-update. See
+for this game yet: removal of the inFAMOUS 2 shader passes by hash, ultrawide
+camera/HUD fix and the self-update (GPU lighting and SSAO do not apply: this
+game has no such SPU jobs). See
 [launcher/README.md](launcher/README.md).
 
 ## Known problems
 
 - The full campaign and long sessions are not validated.
-- Lighting and SSAO still run on the original SPU jobs, which costs fps; the
-  job that does the lighting is being identified (candidate: image 209).
+- On Android the game is not at 30 fps yet (about 21-22 walking in the city at
+  720p), and the tablet runs at its thermal ceiling. Two chains each take more
+  than a 30 fps frame: the RSX thread (the draw stream into Vulkan) and the
+  main thread waiting on its SPU jobs (visibility cull, then Edge geometry).
 - Ultrawide aspect ratios stretch the HUD: the camera patch is limited to the
   inFAMOUS 2 EBOOT hash.
 - The first time the game shows a new effect, its shader is translated on the
@@ -127,8 +135,10 @@ passes by hash, ultrawide camera/HUD fix and the self-update. See
 What is being worked on now (details in [ROADMAP.md](ROADMAP.md)):
 
 - **Playing the whole story**, past the tutorial, and fixing what turns up.
-- **GPU lighting and SSAO** for this game: find the lighting job, map its
-  buffers and signals, compare with the Metal shaders of inFAMOUS 2.
+- **Android at a constant 720p 30 fps, without heating up**, with the same
+  image: less CPU per draw on the RSX thread (multi-draw indirect, constant
+  windows, a bindless texture table), and less waiting between the main thread
+  and its SPU jobs. Frame generation is there as an option, not as the answer.
 - **Fixes for the original game's problems** (fps drops, aliasing, pop-in,
   camera, climbing, combat, AI, checkpoints, textures): the ones about image
   and speed come from the runtime's levers, the ones about game logic need
@@ -190,6 +200,24 @@ CI (`.github/workflows/`) builds the launcher for macOS, Windows and Linux and
 checks the Python and shell tools on every change; no game data is involved.
 Releases carry the macOS files only: the Windows and Linux builds are a check
 that the launcher still compiles there, not something to install.
+
+### Android (experimental)
+
+The APK is made on the Mac from the same lifted code; it carries no game data
+and no keys, and `push_data.sh` copies your own install to the device over
+adb. From `infamous1-lle/`:
+
+```sh
+android/build.sh                  # build/android/port/libmain.so (+ libSDL2.so)
+android/package_apk.sh --install  # debug-signed APK, installed over adb
+android/push_data.sh              # the game, dev_flash, a COPY of the saves
+```
+
+What it needs, the device it was measured on, the switches and every
+measurement are in
+[infamous1-lle/notes/android/README.md](infamous1-lle/notes/android/README.md).
+The Android defaults are set in `infamous1-lle/infamous1_android.cpp`; any of
+them can be changed with a line in the app's `env.txt`.
 
 ## Playing from the terminal
 

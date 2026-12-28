@@ -7,14 +7,16 @@ comes next. `[x]` = done and verified; `[ ]` = to do. Evidence and logs are in
 [NOTES.md](NOTES.md); the features brought from the inFAMOUS 2 port are in
 [PORT_FEATURES.md](PORT_FEATURES.md).
 
-## Status at a glance (2026-11-11)
+## Status at a glance (2026-12-28)
 
 - **Runs:** boot, studio logos, Bink videos, the 3D title screen, START, the opening explosion and Cole in the prologue tutorial ("Use the right stick to look up at the chopper"). Played headless with a scripted pad (`tools/play_prologue.sh`); the launcher also starts the game in a Metal window.
-- **Speed:** ~44 fps in the menu and cutscenes, headless, on Apple silicon (the console aimed at 30). Gameplay fps is not measured yet.
+- **Speed:** ~44 fps in the menu and cutscenes, headless, on Apple silicon (the console aimed at 30). Gameplay fps on the Mac is not measured yet.
+- **Android (experimental):** the same game on a Snapdragon tablet (Lenovo TB390FU, Adreno 825), on Vulkan with on-screen controls, from the menus into the open world. At 720p and draw distance 0.9: 12.5 fps at the first run (2026-12-18), a median of about 21-22 fps walking in the city now, with the same image (checked by video). Not 30 fps yet; the chip sits at its 105 °C ceiling. Details below and in [infamous1-lle/notes/android/README.md](infamous1-lle/notes/android/README.md).
 - **Rebuild:** `infamous1-lle/tools/rebuild.py` builds the game from the player's copy in one command; from a clean folder it reproduced the tested build byte for byte and booted to the tutorial.
 - **App:** the macOS bundle builds, 72 tests pass (3 optional ones skipped), and its Play button starts the game (`BootCheck: type=2, titleId=NPUA80480`). The install/rebuild screen is on again (not clicked through yet); the self-update is off.
 - **Release:** none yet.
-- **What is left for a "1.0 playable on Mac":** play the whole story (nobody has gone past the tutorial) and fix what that turns up, move the lighting and SSAO jobs to the GPU for speed, and a release of the app.
+- **What is left for a "1.0 playable on Mac":** play the whole story (nobody has gone past the tutorial) and fix what that turns up, and a release of the app. (Moving lighting and SSAO to the GPU, as in inFAMOUS 2, does not apply: this game has no such SPU jobs.)
+- **What is left on Android:** a constant 720p 30 fps that does not heat the tablet, with the same image.
 - **Not yet:** Windows and Linux.
 
 ## History
@@ -24,6 +26,10 @@ comes next. `[x]` = done and verified; `[ ]` = to do. Evidence and logs are in
 - **2026-11-06/08, bring-up:** the LLE boot (firmware, SPURS, `Wws_Job` policy module) on the inFAMOUS 1 fork, modelled on the inFAMOUS 2 port. The boot stalled in `boot4`/`boot5`, with `sys_memory allocate(0x100000)` returning forever (26,865 tries, `ENOMEM` after 125 allocations up to `0x4FF00000`).
 - **2026-11-09, the title screen:** the memory window fix (`PS3_MEM_ALLOC_SIZE`) and the HDD boot (`cellGame` `CATEGORY`) got the recomp to the 3D title screen "Press the Start Button", and past the explosion to Cole in the tutorial.
 - **2026-11-10, the app and the feature comparison:** the inFAMOUS 2 launcher adapted (own title, paths, ids and settings), anisotropic 16× checked, the lighting-job candidate found, and this roadmap.
+- **2026-12-17/18, Android:** the toolkit and the port compiled for `aarch64-linux-android31`, a Vulkan backend for the RSX, on-screen controls; the game ran on the tablet into the world at ~12.5 fps at the pier.
+- **2026-12-21/23, Android speed:** NEON paths for the PPU/VMX, the SPU and texture decoding, decals that read their own render target as a Vulkan input attachment (GPU 27 → 7.4 ms), thread placement, less spinning, PGO: 9.5 → 21-23 fps in 10 s windows with Cole moving.
+- **2026-12-22, the SPU job map:** a profile showed that this game has no lighting or SSAO job (image 209 is animation), so the inFAMOUS 2 GPU passes do not port.
+- **2026-12-27, the RSX path rewritten for speed:** the draw stream stops imitating the console step by step (exact savers in the engine, per-draw memos, multi-draw indirect, constant windows), the SPU runtime (spurt v2) and the main thread's runtime calls get fast paths, two Edge vertex codecs run as host code, and ZeroFG frame generation is an option.
 
 ---
 
@@ -94,16 +100,39 @@ comes next. `[x]` = done and verified; `[ ]` = to do. Evidence and logs are in
 
 ## After it is playable (improvements)
 
-### Speed: lighting and SSAO on the GPU
+### Speed: lighting and SSAO on the GPU (does not apply)
 
-In inFAMOUS 2 this took the New Marais walk from 12 to 15 fps and from 21 to 28 fps. Here it needs the work specific to this game, because the hooks of the second game depend on other jobs, local-store layouts, buffers and synchronisation.
+In inFAMOUS 2 this took the New Marais walk from 12 to 15 fps and from 21 to 28 fps. In this game there is nothing to move:
 
-1. [ ] Identify in a gameplay trace the jobs that produce lighting and SSAO.
-2. [ ] Map each job's parameters, input/output buffers and completion signals.
-3. [ ] Confirm the lighting job. The leading candidate is image **209** = `jobmod_6cbbde2f1bfc_e9d68` (entry `0xDD68`, 43,616 B, source streamed from `0x61E680` to LS `0x4000`), the most streamed overlay in boot and cutscenes (13×), the same profile as inFAMOUS 2's lighting job. Alternatives: image 215 (`jobmod_cbe85abb417c_e12058`, 6×) and 218 (`jobmod_d46637430ef9_e5bb8`, 6×). The test: stub the candidate's per-tile routine with `spu_replace_function` and look at the visual effect; in inFAMOUS 2 a broken lighting job meant glossy props blown out to white.
-4. [ ] Compare the formulas with the Metal shaders of inFAMOUS 2 and adapt what differs.
-5. [ ] Compare SPU against GPU on the same scene before turning the shortcuts on.
-6. [ ] Port `gpu_light.c` and `gpu_ssao.c` (placeholders for now: the inFAMOUS 2 ones reference that game's `jobmod_*` symbols).
+- [x] Identify in a gameplay trace the jobs that produce lighting and SSAO (2026-12-22, a profile on the Android tablet): there are none. The heavy SPU jobs are Edge geometry (image 202, 13% of samples: triangle culling and skinning), audio (the task images, 8.7%), the visibility cull "visprog" (4.8%, its result goes back to the PPU in the same frame) and animation (image 209, 3%: not lighting, as this roadmap guessed). Their code shares at most 0.7% of its opcodes with inFAMOUS 2's lighting job, so `gpu_light.c` / `gpu_ssao.c` do not port.
+- The speed work went to the SPU runtime, the Edge job, the main thread and the RSX path instead (see Android below; the toolkit changes help the Mac build too).
+
+### Android (experimental)
+
+The device: Lenovo TB390FU, Snapdragon 8s Gen 4 (SM8735, Adreno 825), Android 16, a 120 Hz panel. Every number is 720p with draw distance 0.9 (never lower), walking a fixed route in the city, median of the run; the picture of every change is checked by recording a video and scanning it for flicker.
+
+Done:
+
+- [x] The port on Android (2026-12-18): Vulkan backend for the RSX, on-screen controls, the game copied with `push_data.sh` from the owner's own install, saves copied and never overwritten. ~12.5 fps at the pier.
+- [x] First speed pass (2026-12-21/23): NEON paths for PPU/VMX, SPU and texture decode; decals that read their own render target as an input attachment (259 colour copies a frame to 0, GPU 27 → 7.4 ms); thread placement off the slow cores; naps instead of spinning in the main thread's job wait; Adreno turbo off and ADPF told each frame's CPU time; two visibility-cull leaves as host code (29 M calls checked, 0 differences); PGO. 9.5 → 21-23 fps in short windows.
+- [x] Build flags (2026-12-27): ThinLTO, hot symbol order, `cortex-a720` tuning, PPU registers as locals, SPU float in the SPU's own round-to-zero (`SPU_FLOAT_RZ=1`).
+- [x] The RSX thread stops imitating the console step by step (2026-12-27), each piece exact and checked on the device before it went on by default:
+  - FIFO register stores straight to the state, constant packets in one go (36 M words checked, 0 mismatches);
+  - seven engine savers (fragment-program, geometry, vertex-texture, layout and surface memos, no texture copy, leaner binds) and a cross-frame draw-state memo;
+  - Vulkan per-draw memos (descriptor generations, draw memo, descriptor-set merge), the vertex buffer bound once at a common base (`VK_VB_BASE`), the vertex and fragment constants read through moving windows instead of rebinding per draw (`VK_VS_WINDOW`, `VK_FS_WINDOW`);
+  - multi-draw indirect (`VK_MDI`): runs of about 6 draws become one indirect call, 0 differences in verify mode.
+  - Measured together: 21.3 / 22.1 fps against 19.0 / 18.2 without them on the same route (+12-17%), clean video.
+- [x] SPU runtime fast paths (spurt v2: fence, inline channels, direct DMA) and the main thread's runtime calls (`PS3_PPU_LEAN`); the main thread waits on its SPU jobs with a futex.
+- [x] Two Edge vertex codecs as host code (`INFAMOUS1_NATIVE_EDGE`), exact under the SPU's round-to-zero: 1.04 M calls checked on the device, 0 differences; without `SPU_FLOAT_RZ` they fall back to the old path by themselves.
+- [x] ZeroFG frame generation as an option (`PS3_FRAMEGEN=1`, off): about 28-31 fps shown from 15-20 real frames, 1.2-1.8 ms of GPU per generated frame, 65-83 ms latency; one smeared frame over a camera cut in a minute of play. Under it, `PS3_FPS_CAP` caps the real frames.
+- [x] A 30 Hz frame-rate hint to the panel (`PS3_SURFACE_FPS=30`) and a 30 fps cap, so the 120 Hz panel and the GPU do not work for frames nobody sees.
+
+To do:
+
+- [ ] **A constant 720p 30 fps, cool.** Two chains each take more than 33 ms: the RSX thread (~78-82% busy; ~3 ms a frame waiting on fences, ~3.5 ms handing frames to the presenter) and the main thread waiting on its SPU jobs (visibility cull → Edge geometry). Both have to come down.
+- [ ] The fragment-constant window holding the pixel block next to the vertex slot (fixed in 5d95e22; on the device before it, 84% of draws fell back), and the bindless texture table (`VK_TEX_TABLE`, off: in the model, mean multi-draw run 5.5 → 8.5, 12.7% fewer backend instructions per draw). Both to measure on the device.
+- [ ] The heat: the chip sits at 105 °C and is throttled to 2.3-2.6 GHz; with frame generation on, fewer presents (one per 30 Hz slot).
+- [ ] Long sessions and the rest of the story on the tablet.
 
 ### Ultrawide and the HUD
 
@@ -134,7 +163,7 @@ Raised by Erik (2026-11-10), with the technical plan for each item. Image and sp
 
 | Problem | What happened in the original | Plan in the port | State |
 |---|---|---|---|
-| FPS drops | Dips during explosions, fights and busy areas | 1) The recomp already runs ~44 fps (the console aimed at 30). 2) Move the lighting/SSAO job to the GPU (above). 3) The shader cache avoids translation hitches | 🟡 partial (2 and 3 pending) |
+| FPS drops | Dips during explosions, fights and busy areas | 1) The recomp already runs ~44 fps on the Mac (the console aimed at 30). 2) The lighting/SSAO GPU move does not apply here (no such jobs); the CPU paths were sped up instead (Android: 9.5 → 21-22 fps at 720p). 3) The shader cache avoids translation hitches | 🟡 partial (Android not at 30 yet) |
 | Aliasing | Jagged edges on buildings, wires and objects | `PS3_AA=fxaa/smaa` + `PS3_UPSCALE=metalfx` + `PS3_RES_SCALE=2` (1440p), already in the launcher; static A/B on the rooftop fence done (`infamous1-lle/notes/aa/`), in motion still to see | 🟢 available, still-frame A/B validated |
 | Climbing | Cole grabbed unwanted objects or missed the right point | A logic patch in the lift: map the raycast/grab (`game_patches.cpp`); may need tuning by constant | ⚪ not started (heavy) |
 | Pop-in | Objects and detail appeared as the player got close | Streaming already runs from a local SSD (faster than the PS3). Draw distance: the game's distance table, scaled by `PS3_DRAW_DISTANCE` (launcher "Draw distance") | 🟡 partial (knob in, to try in play) |
@@ -153,7 +182,7 @@ Raised by Erik (2026-11-10), with the technical plan for each item. Image and sp
 
 1. **Validate the image presets** (AA + `RES_SCALE` 1440p): capture A/B, immediate, zero risk (no game code touched).
 2. **`profile_run.sh`**: fps per period and the hottest code in gameplay, a baseline before the GPU lighting.
-3. **GPU lighting/SSAO**: confirm image 209 by A/B, map the LS layout/labels, port `gpu_light.c`.
+3. ~~**GPU lighting/SSAO**~~: does not apply (no such jobs in this game, 2026-12-22); the speed work is on the CPU paths and the RSX thread (Android section).
 4. **Pop-in/LOD**: hunt for the streaming constants in the EBOOT.
 5. **Camera / climbing / combat / AI / checkpoints**: each a reverse-engineering project of its own, by order of annoyance.
 
@@ -161,7 +190,7 @@ Raised by Erik (2026-11-10), with the technical plan for each item. Image and sp
 
 - Logic patches follow the pattern of `game_patches.cpp`: filtered by the program-header hash, never apply an inFAMOUS 2 patch to this EBOOT.
 - Every image validation is a capture A/B (`tools/capture.sh`) on the same scene, with the machine idle (`tools/profile_run.sh` serialises itself).
-- Before touching GPU lighting, photograph the baseline with the original SPU job.
+- Every speed change keeps the picture identical: verify modes on the device first, then a recorded video scanned for flicker; the draw distance never goes below 0.9.
 
 ---
 
@@ -186,6 +215,7 @@ Raised by Erik (2026-11-10), with the technical plan for each item. Image and sp
 - [x] Metal window at 1280×720, 32 shader pipelines compiled at boot.
 - [x] Anisotropic filtering up to 16×.
 - [x] ~44 fps in the menu and cutscenes, headless.
+- [x] Android on Vulkan, from the menus into the world, 720p at about 21-22 fps walking (see the Android section).
 
 ### App and tools
 
