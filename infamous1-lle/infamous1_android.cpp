@@ -1017,12 +1017,21 @@ void infamous1_android_setup(int* argc, char*** argv)
     set_default("PS3_SPURT", "39");
     set_default("PS3_SPU_DMA_FAST", "1");
     set_default("PS3_SPU_OVL_LEAN", "1");
+    /*  - Per-16-byte-line overlay filter (4.2% of job-SPU time), lean MFC
+     *    submit (1.8%), and single-wake futex + bounded WFE hand-offs on the
+     *    PPU<->SPU job chain (7af2e66: test_spu_rt_line 369/0, plw 28/28). */
+    set_default("PS3_SPU_OVL_LINE", "1");
+    set_default("PS3_SPU_MFC_LEAN", "1");
+    set_default("SPU_CH_WFE_US", "150");
     set_default("SPU_FLOAT_RZ", "1");
     /*  - PPU main-thread fast paths (8658eb5: ICALL_FAST + 32 KB front cache,
      *    PRX_MEMO, PROF_LAZY, GCM_PUMP_PEEK; ~1.0-1.4 ms/frame) + event-based
      *    futex wait on SPU completion counters. */
     set_default("PS3_PPU_LEAN", "1");
     set_default("PPU_WAIT_FUTEX", "1");
+    set_default("PPU_WAIT_FUTEX_WAKE1", "1");
+    set_default("PPU_WAIT_WFE_US", "150");
+    set_default("PPU_WAIT_WFE_REARM", "1");
     /*  - Under PPU_WAIT_FUTEX=1 (event-based SPU wake), spinning 50 us before
      *    sleeping burned ~20% of the 3.2 GHz prime core (~39.5k sleeps/10s);
      *    10 us still catches instant completions with ~5x less prime heat. */
