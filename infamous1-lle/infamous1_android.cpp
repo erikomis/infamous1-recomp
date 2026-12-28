@@ -1002,7 +1002,6 @@ void infamous1_android_setup(int* argc, char*** argv)
     set_default("VK_AB_FRAME", "1");
     set_default("VK_VS_WINDOW", "1");
     set_default("VK_FS_WINDOW", "1");
-    set_default("VK_TEX_TABLE", "1");
     set_default("VK_MDI", "1");
     /*  - Bindless texture table (8a4c7b3): one update-after-bind set, the
      *    per-draw texture indices ride with the pixel-constant block, so a
