@@ -1004,8 +1004,12 @@ void infamous1_android_setup(int* argc, char*** argv)
     /*  - SPU worker 0 runs audio only (~66% of a core in p62xm): move it to
      *    the two otherwise-idle 2.0 GHz slow cores so the four critical-path
      *    SPU workers (cull/Edge/anim) and RSX thread do not contend with it
-     *    on the fast mid cores (INFAMOUS1_AUDIO_SPU=-1 in env.txt = off). */
+     *    on the fast mid cores (INFAMOUS1_AUDIO_SPU=-1 in env.txt = off).
+     *  - INFAMOUS1_SPU_PLACE_TID=1 tracks every SPU thread by tid instead of
+     *    slot so group 0x1001's audio slot 0 no longer overwrites group 0x1000
+     *    job worker 0 (which otherwise spent 49-58% of time on 2.0 GHz cores). */
     set_default("INFAMOUS1_AUDIO_SPU", "0");
+    set_default("INFAMOUS1_SPU_PLACE_TID", "1");
     /*  - nap in the PPU spin waits instead of burning the core: same or more
      *    fps with less CPU, so less heat and less throttling. */
     set_default("PPU_SPIN_NAP_US", "50");
@@ -1046,10 +1050,12 @@ void infamous1_android_setup(int* argc, char*** argv)
      *    changes the sampled hash missed. */
     set_default("PS3RECOMP_ENG_LAZY_REFS", "1");
     set_default("PS3RECOMP_ENG_TEX_WGEN", "1");
-    /*  - FIFO direct register stores & constant-packet fast path (e2c02a9:
-     *    36M words verified, 0 mismatches, -48% dispatch cycles/draw). */
+    /*  - FIFO direct register stores, constant-packet fast path (e2c02a9:
+     *    36M words verified, 0 mismatches, -48% dispatch cycles/draw) and NEON
+     *    8-word SPU-park scan (68fbb39: 1.08M cases, 2.8-3x faster). */
     set_default("GCM_FAST_WALK", "1");
     set_default("GCM_DIRECT_STORE", "1");
+    set_default("GCM_SPU_PUT_SCAN", "1");
     set_default("RSX_DSP_CONST_PACKET", "1");
     /*  - Seven exact RSX-thread engine savers (ed04d7a: 312 runs, 0
      *    mismatches) + cross-frame draw state memo (01b4abc: 1260/1260

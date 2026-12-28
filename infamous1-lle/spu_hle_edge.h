@@ -231,8 +231,8 @@ EDGE_I V edge_tbl(V a, V b, uint8x16_t ix) { uint8x16x2_t t; t.val[0] = EDGE_U8(
  * range test lets through with one of them said is a difference. */
 #ifdef EDGE_SELFTEST
 static _Thread_local int t_edge_exact_needed;
-EDGE_I V edge_seen(V r) { if (spr_bad(spr_mag(r))) t_edge_exact_needed = 1; return r; }
-EDGE_I void edge_seen_c(V a, V b) { if (spr_badc(spr_max(spr_mag(a), spr_mag(b)))) t_edge_exact_needed = 1; }
+EDGE_I V edge_seen(V r) { if (spr_bad_any(spr_mag(r))) t_edge_exact_needed = 1; return r; }
+EDGE_I void edge_seen_c(V a, V b) { if (spr_badc_any(spr_max(spr_mag(a), spr_mag(b)))) t_edge_exact_needed = 1; }
 #else
 #define edge_seen(r) (r)
 #define edge_seen_c(a, b) (void)0

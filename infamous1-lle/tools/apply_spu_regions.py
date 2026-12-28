@@ -61,6 +61,7 @@ import subprocess
 import sys
 
 TASK_IMAGES = ("spu_0002_at_00691480", "spu_0003_at_006A4E80", "spu_0004_at_006C0B00")
+POLICY_IMAGES = ("wwsjob_pm_at_0069E400",)
 
 # Host code for whole region functions. "sha1": of the module's bytes, which the host code and the liveness
 # argument for the registers it leaves alone (tools/cull_hle/README.md, tools/edge_hle/README.md) were written from; "code": (lo, hi, sha1)
@@ -73,6 +74,13 @@ NATIVE = {
                  (0x4D9C, 0x4DD8, "2617b668b128b765314ede3ace91089e318a7099")),     # the record walk's jump table
         "include": "../../spu_hle_cull.h",                                          # from spu/<module>/spu_regions.c
         "funcs": {0x4778: "inf1_spu_hle_cull_4778", 0x7AE0: "inf1_spu_hle_cull_7ae0"},
+        "more": ({
+            "code": ((0x4A90, 0x6D50, "3b566bf341c2e90247175ff72aaa7c497613d53f"),  # record walker + 14 handlers
+                     (0x4D9C, 0x4DD8, "2617b668b128b765314ede3ace91089e318a7099")), # jump table
+            "include": "../../spu_hle_cull_walk.h",
+            "funcs": {0x5028: "inf1_spu_cull_walk_5028", 0x6CF8: "inf1_spu_cull_walk_6cf8"},
+            "needs": "_region_{addr:05X}_merged(spu_context* ctx, uint8_t* ls, uint32_t csr)\n{{",
+        },),
     },
     "jobmod_2e6aac472eee_ec2c0": {
         "sha1": "2e6aac472eee911ddd5a3551966623a9edaf6c26",
@@ -82,6 +90,10 @@ NATIVE = {
         "funcs": {0xF8B8: "inf1_spu_hle_edge_f8b8"},
         # a second header for the same module: the skinning, by the toolkit's merged functions (MERGE)
         "more": ({
+            "code": ((0xF400, 0xF8B8, "19b11d795f6c5ad1f46ea0134ac92b180275cfd0"),),    # 4-vertex MVP screen transform loop
+            "include": "../../spu_hle_edge_xform.h",
+            "funcs": {0xF400: "inf1_spu_hle_edge_f400"},
+        }, {
             "code": ((0xDC40, 0xF400, "e7b3e4604e4a5ed90d7029282d639b742263bfd2"),                                # entries, threaded pieces, epilogue
                      (0x10FC0, 0x11080, "9e344d0d998ec2768df35b0fcd1fedcc0fb069fb")),                              # the pieces' jump tables
             "include": "../../spu_hle_edge_skin.h",
@@ -110,6 +122,11 @@ NATIVE_BASE = 0x4000            # lift_jobmods.BASE
 # and every other piece never is): a piece that is missing only sends its jump out through the context to the
 # regions, as before, so the lists decide speed and size, never the result. tools/edge_skin/README.md.
 MERGE = {
+    "jobmod_50f371dc382d_e3d90": (
+        ((0x5028, 0x6CF8),      # visibility record walker + all 14 jump-table handlers at 0x4D9C
+         (0x4DD8, 0x5040, 0x5088, 0x51A8, 0x51F0, 0x5310, 0x5334,
+          0x53B4, 0x5460, 0x548C, 0x55B0, 0x5870, 0x593C, 0x5A58)),
+    ),
     "jobmod_2e6aac472eee_ec2c0": (
         ((0xDC40,),             # positions
          (0xDFB0, 0xE018, 0xE088, 0xE090, 0xE098, 0xE120, 0xE1C0, 0xE1C4, 0xE1C8,
@@ -288,10 +305,10 @@ def main():
     import lift_jobmods as lj                       # noqa: E402
     from relift_spu_returns import gap_seeds        # noqa: E402
 
-    for name in [] if a.jobmods_only or a.only else TASK_IMAGES:
+    for name in [] if a.jobmods_only or a.only else TASK_IMAGES + POLICY_IMAGES:
         elf = spu / "images" / (name + ".elf")
         if (spu / name / "spu_recomp.c").exists():
-            if a.no_gap_seeds:
+            if a.no_gap_seeds or name in POLICY_IMAGES:
                 # the lift's own function starts: a region for each, so every lifted function gets a hook
                 seeds = {int(x, 16) for x in re.findall(r"^void " + name + r"_spu_func_([0-9A-F]{8})\(spu_context\* ctx\) \{",
                                                         (spu / name / "spu_recomp.c").read_text(), re.M)}
