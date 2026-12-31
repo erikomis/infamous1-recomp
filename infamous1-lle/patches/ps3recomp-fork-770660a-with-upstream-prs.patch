@@ -976,10 +976,10 @@ index 00000000..1b2655d6
 +
 +#endif
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index d2f8c671..0e14bd5a 100644
+index d2f8c671..c67a1590 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
-@@ -13,13 +13,16 @@
+@@ -13,13 +13,25 @@
   */
  
  #include "../../runtime/memory/vm.h"   /* vm_commit */
@@ -993,10 +993,27 @@ index d2f8c671..0e14bd5a 100644
  #include <stdint.h>
  #include <math.h>
 +#include <ctype.h>
++
++#if defined(__aarch64__)
++  #include <arm_neon.h>
++#endif
++#if defined(__ANDROID__)
++  #include <sys/prctl.h>
++  #include <sys/resource.h>
++  #include <strings.h>
++#endif
  
  /* Event-queue push/lookup (runtime/syscalls/sys_event.c). Forward-declared
   * rather than including sys_event.h to avoid pulling PPU context/syscall
-@@ -160,13 +163,128 @@ static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+@@ -135,6 +147,7 @@ static AudioPortSlot  s_ports[CELL_AUDIO_PORT_MAX];
+ typedef struct {
+     int  in_use;
+     u64  key;
++    uint32_t cached_qid;
+ } AudioNotifySlot;
+ static AudioNotifySlot s_notify_queues[CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES];
+ 
+@@ -160,16 +173,571 @@ static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
   * Host audio output backend
   * -----------------------------------------------------------------------*/
  
@@ -1059,10 +1076,426 @@ index d2f8c671..0e14bd5a 100644
 +    s_host_gain = audio_volume_gain(v);
 +}
 +
++/* Queue band the POSIX mixer's pacer steers into (host frames queued ahead of
++ * the device, read just before a block is mixed): below lo it runs ~7% fast,
++ * above hi ~7% slow, at or above cap it skips the block (device paused).
++ * audio_backend_init sets them for its backend. */
++static u32 s_q_lo = CELL_AUDIO_BLOCK_SAMPLES * 2u;
++static u32 s_q_hi = CELL_AUDIO_BLOCK_SAMPLES * 3u;
++static u32 s_q_cap = CELL_AUDIO_BLOCK_SAMPLES * 6u;
++/* How it steers: 0 = in two steps (7% fast below lo, 7% slow above hi), 1 =
++ * in proportion to the distance from the middle of the band (the direct
++ * AAudio backend; audio_pacer_step_ns). */
++static int s_pll_prop;
++
  #if AUDIO_BACKEND_SDL2
  
  static SDL_AudioDeviceID s_sdl_audio_dev = 0;
  
++#if defined(__ANDROID__) || defined(PS3_AUDIO_RING_TEST)
++/* The single-producer/single-consumer ring between the mixer thread and the
++ * device's callback (Android, below). Built on the host too with
++ * PS3_AUDIO_RING_TEST, for libs/audio/tests/test_audio_pacer.c.
++ *
++ * The consumer starts playing only once the ring holds s_aa_prime_need frames
++ * (the pacer's lower bound the first time and after a resume), so the cushion
++ * is in place before the first frame leaves. A callback that finds the ring
++ * short plays silence for the missing frames only. One that finds it EMPTY
++ * stops again until s_aa_reprime frames are queued (PS3_AUDIO_REPRIME_MS,
++ * default 8; 0 = play whatever arrives): a producer that comes back one block
++ * at a time would otherwise be played a block, a gap, a block, a gap. */
++#include <stdatomic.h>
++#define AA_RING_FRAMES 16384u          /* power of two: ~341 ms at 48 kHz */
++static float s_aa_ring[AA_RING_FRAMES * 2];
++static _Atomic unsigned long long s_aa_wr, s_aa_rd;   /* frames, monotonic */
++static volatile int s_aa_primed;       /* the consumer is playing */
++static volatile int s_aa_flush;        /* set by anyone: the consumer drops what is queued and primes again */
++static u32 s_aa_prime_need;            /* frames before the consumer starts (consumer's, set at open) */
++static u32 s_aa_reprime;               /* frames before it starts again after running empty; 0 = at once */
++/* AUDIO_STATS counters, written by the consumer, read by the mixer */
++static _Atomic unsigned s_aa_under_events, s_aa_under_frames, s_aa_cb_n, s_aa_reprimes;
++
++/* Consumer: n frames for the device. */
++static void aa_ring_pull(float* out, u32 n)
++{
++    unsigned long long r = atomic_load_explicit(&s_aa_rd, memory_order_relaxed);
++    const unsigned long long w = atomic_load_explicit(&s_aa_wr, memory_order_acquire);
++    atomic_fetch_add_explicit(&s_aa_cb_n, 1, memory_order_relaxed);
++    if (__builtin_expect(s_aa_flush, 0)) {
++        /* Back from a pause: what is queued was mixed before it. */
++        s_aa_flush = 0;
++        r = w;
++        atomic_store_explicit(&s_aa_rd, r, memory_order_release);
++        s_aa_primed = 0;
++        s_aa_prime_need = s_q_lo;
++    }
++    const unsigned long long avail = w - r;
++    if (!s_aa_primed) {
++        if (avail < s_aa_prime_need) { memset(out, 0, (size_t)n * 2 * sizeof(float)); return; }
++        s_aa_primed = 1;
++        s_aa_prime_need = s_aa_reprime;
++    }
++    const u32 take = avail < (unsigned long long)n ? (u32)avail : n;
++    const u32 pos = (u32)(r & (AA_RING_FRAMES - 1));
++    const u32 first = take < AA_RING_FRAMES - pos ? take : AA_RING_FRAMES - pos;
++    memcpy(out, s_aa_ring + pos * 2, (size_t)first * 2 * sizeof(float));
++    if (take > first) memcpy(out + first * 2, s_aa_ring, (size_t)(take - first) * 2 * sizeof(float));
++    if (take < n) {
++        memset(out + take * 2, 0, (size_t)(n - take) * 2 * sizeof(float));
++        atomic_fetch_add_explicit(&s_aa_under_events, 1, memory_order_relaxed);
++        atomic_fetch_add_explicit(&s_aa_under_frames, n - take, memory_order_relaxed);
++        if (take == 0 && s_aa_reprime) {
++            s_aa_primed = 0;
++            atomic_fetch_add_explicit(&s_aa_reprimes, 1, memory_order_relaxed);
++        }
++    }
++    atomic_store_explicit(&s_aa_rd, r + take, memory_order_release);
++}
++
++/* Producer: one mixed block. */
++static void aa_submit(const float* stereo, u32 n)
++{
++    const unsigned long long w = atomic_load_explicit(&s_aa_wr, memory_order_relaxed);
++    const unsigned long long r = atomic_load_explicit(&s_aa_rd, memory_order_acquire);
++    if (w - r + n > AA_RING_FRAMES) return;          /* full (never with the cap) */
++    const u32 pos = (u32)(w & (AA_RING_FRAMES - 1));
++    const u32 first = n < AA_RING_FRAMES - pos ? n : AA_RING_FRAMES - pos;
++    memcpy(s_aa_ring + pos * 2, stereo, (size_t)first * 2 * sizeof(float));
++    if (n > first) memcpy(s_aa_ring, stereo + first * 2, (size_t)(n - first) * 2 * sizeof(float));
++    atomic_store_explicit(&s_aa_wr, w + n, memory_order_release);
++}
++
++static u32 aa_ring_queued(void)
++{
++    return (u32)(atomic_load_explicit(&s_aa_wr, memory_order_relaxed) -
++                 atomic_load_explicit(&s_aa_rd, memory_order_acquire));
++}
++#endif /* __ANDROID__ || PS3_AUDIO_RING_TEST */
++
++#if defined(__ANDROID__)
++/* ---------------------------------------------------------------------------
++ * Android: AAudio directly (default; PS3_AUDIO_AAUDIO=0 goes back to SDL).
++ *
++ * SDL 2.32's AAudio driver has no WaitDevice: its audio thread pulls one
++ * 256-frame period from the SDL queue, hands it to AAudioStream_write with a
++ * 1 ms timeout and drops whatever did not fit, then loops. The stream frees
++ * room a burst at a time, so the thread runs ahead of the device: it drops
++ * parts of periods (clicks) while the buffer is full and, with the queue
++ * empty, writes a period of silence instead (a 5.3 ms gap). Here the device's
++ * own callback pulls from a single-producer/single-consumer ring that the
++ * mixer thread fills; a callback that finds the ring short plays silence for
++ * the missing frames only and counts them.
++ *
++ *   PS3_AUDIO_TARGET_MS=n  frames the mixer keeps queued ahead of the device,
++ *                          on top of one device burst (default 16)
++ *   PS3_AUDIO_PERF=lowlat|none|powersave  AAudio performance mode
++ *                          (default lowlat: the device's fast path, callback
++ *                          on a SCHED_FIFO thread)
++ *   PS3_AUDIO_REPRIME_MS=n frames queued before a ring that ran empty plays
++ *                          again (default 8, never above the target; 0 = at once)
++ *
++ * The device side starts at two bursts and grows by a burst each time the
++ * stream reports an xrun (aa_tune), up to eight: the callback thread missed
++ * its slot, which no amount of ring behind it can cover.
++ * -----------------------------------------------------------------------*/
++#include <aaudio/AAudio.h>
++#include <dlfcn.h>
++static AAudioStream* s_aa_stream;      /* opened, closed and reopened on the mixer thread only (init aside) */
++static int s_use_aa;                   /* AAudio is the open backend */
++static volatile int s_aa_restart;      /* error callback: reopen from the mixer */
++static volatile int s_aa_paused;       /* app in the background */
++static int s_aa_burst;
++static int s_aa_retry_in;              /* mixer blocks until the next try at opening a stream */
++static int s_aa_last_xr;               /* the stream's xrun count at the last look (aa_tune) */
++static int s_aa_i16;                   /* PS3_AUDIO_FORMAT=i16: the stream takes 16-bit samples */
++/* The stream's lifetime against cellAudio_host_pause, which runs on the
++ * thread that delivers SDL's lifecycle events: it must not pause or start a
++ * stream the mixer is closing after a route change. */
++static pthread_mutex_t s_aa_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static struct {
++    aaudio_result_t (*createStreamBuilder)(AAudioStreamBuilder**);
++    void (*setDirection)(AAudioStreamBuilder*, aaudio_direction_t);
++    void (*setSampleRate)(AAudioStreamBuilder*, int32_t);
++    void (*setChannelCount)(AAudioStreamBuilder*, int32_t);
++    void (*setFormat)(AAudioStreamBuilder*, aaudio_format_t);
++    void (*setSharingMode)(AAudioStreamBuilder*, aaudio_sharing_mode_t);
++    void (*setPerformanceMode)(AAudioStreamBuilder*, aaudio_performance_mode_t);
++    void (*setUsage)(AAudioStreamBuilder*, aaudio_usage_t);
++    void (*setContentType)(AAudioStreamBuilder*, aaudio_content_type_t);
++    void (*setDataCallback)(AAudioStreamBuilder*, AAudioStream_dataCallback, void*);
++    void (*setErrorCallback)(AAudioStreamBuilder*, AAudioStream_errorCallback, void*);
++    aaudio_result_t (*openStream)(AAudioStreamBuilder*, AAudioStream**);
++    aaudio_result_t (*builderDelete)(AAudioStreamBuilder*);
++    aaudio_result_t (*requestStart)(AAudioStream*);
++    aaudio_result_t (*requestPause)(AAudioStream*);
++    aaudio_result_t (*requestFlush)(AAudioStream*);
++    aaudio_result_t (*requestStop)(AAudioStream*);
++    aaudio_result_t (*close)(AAudioStream*);
++    int32_t (*getFramesPerBurst)(AAudioStream*);
++    aaudio_result_t (*setBufferSizeInFrames)(AAudioStream*, int32_t);
++    int32_t (*getBufferSizeInFrames)(AAudioStream*);
++    int32_t (*getBufferCapacityInFrames)(AAudioStream*);
++    int32_t (*getXRunCount)(AAudioStream*);
++    int32_t (*getSampleRate)(AAudioStream*);
++    int32_t (*getChannelCount)(AAudioStream*);
++    aaudio_format_t (*getFormat)(AAudioStream*);
++    aaudio_performance_mode_t (*getPerformanceMode)(AAudioStream*);
++    aaudio_sharing_mode_t (*getSharingMode)(AAudioStream*);
++    const char* (*resultText)(aaudio_result_t);
++} aa;
++
++static int aa_load(void)
++{
++    static int done = 0;
++    if (done) return done > 0 ? 0 : -1;
++    done = -1;
++    void* h = dlopen("libaaudio.so", RTLD_NOW);
++    if (!h) return -1;
++#define AA_SYM(field, name) if (!(*(void**)&aa.field = dlsym(h, name))) return -1
++    AA_SYM(createStreamBuilder, "AAudio_createStreamBuilder");
++    AA_SYM(setDirection, "AAudioStreamBuilder_setDirection");
++    AA_SYM(setSampleRate, "AAudioStreamBuilder_setSampleRate");
++    AA_SYM(setChannelCount, "AAudioStreamBuilder_setChannelCount");
++    AA_SYM(setFormat, "AAudioStreamBuilder_setFormat");
++    AA_SYM(setSharingMode, "AAudioStreamBuilder_setSharingMode");
++    AA_SYM(setPerformanceMode, "AAudioStreamBuilder_setPerformanceMode");
++    AA_SYM(setUsage, "AAudioStreamBuilder_setUsage");
++    AA_SYM(setContentType, "AAudioStreamBuilder_setContentType");
++    AA_SYM(setDataCallback, "AAudioStreamBuilder_setDataCallback");
++    AA_SYM(setErrorCallback, "AAudioStreamBuilder_setErrorCallback");
++    AA_SYM(openStream, "AAudioStreamBuilder_openStream");
++    AA_SYM(builderDelete, "AAudioStreamBuilder_delete");
++    AA_SYM(requestStart, "AAudioStream_requestStart");
++    AA_SYM(requestPause, "AAudioStream_requestPause");
++    AA_SYM(requestFlush, "AAudioStream_requestFlush");
++    AA_SYM(requestStop, "AAudioStream_requestStop");
++    AA_SYM(close, "AAudioStream_close");
++    AA_SYM(getFramesPerBurst, "AAudioStream_getFramesPerBurst");
++    AA_SYM(setBufferSizeInFrames, "AAudioStream_setBufferSizeInFrames");
++    AA_SYM(getBufferSizeInFrames, "AAudioStream_getBufferSizeInFrames");
++    AA_SYM(getBufferCapacityInFrames, "AAudioStream_getBufferCapacityInFrames");
++    AA_SYM(getXRunCount, "AAudioStream_getXRunCount");
++    AA_SYM(getSampleRate, "AAudioStream_getSampleRate");
++    AA_SYM(getChannelCount, "AAudioStream_getChannelCount");
++    AA_SYM(getFormat, "AAudioStream_getFormat");
++    AA_SYM(getPerformanceMode, "AAudioStream_getPerformanceMode");
++    AA_SYM(getSharingMode, "AAudioStream_getSharingMode");
++    AA_SYM(resultText, "AAudio_convertResultToText");
++#undef AA_SYM
++    done = 1;
++    return 0;
++}
++
++static aaudio_data_callback_result_t aa_data_cb(AAudioStream* st, void* ud,
++                                                void* data, int32_t n)
++{
++    (void)st; (void)ud;
++    if (n <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
++    if (!s_aa_i16) { aa_ring_pull((float*)data, (u32)n); return AAUDIO_CALLBACK_RESULT_CONTINUE; }
++    /* PS3_AUDIO_FORMAT=i16: the same frames, as 16-bit. */
++    int16_t* o = (int16_t*)data;
++    float tmp[512 * 2];
++    for (u32 done = 0; done < (u32)n;) {
++        const u32 k = (u32)n - done < 512u ? (u32)n - done : 512u;
++        aa_ring_pull(tmp, k);
++        for (u32 i = 0; i < k * 2; i++) {
++            float v = tmp[i] * 32767.0f;
++            v = v > 32767.0f ? 32767.0f : v < -32768.0f ? -32768.0f : v;
++            o[done * 2 + i] = (int16_t)lrintf(v);
++        }
++        done += k;
++    }
++    return AAUDIO_CALLBACK_RESULT_CONTINUE;
++}
++
++static void aa_error_cb(AAudioStream* st, void* ud, aaudio_result_t err)
++{
++    (void)st; (void)ud;
++    /* Headphones in or out, a route change: the stream is gone. Reopening is
++     * not allowed on this thread; the mixer does it. */
++    fprintf(stderr, "[cellAudio] AAudio error %d (%s): reopening\n", (int)err, aa.resultText(err));
++    s_aa_restart = 1;
++}
++
++static int aa_open(void)
++{
++    AAudioStreamBuilder* b = NULL;
++    if (aa.createStreamBuilder(&b) != AAUDIO_OK || !b) return -1;
++    aaudio_performance_mode_t pm = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
++    const char* pe = getenv("PS3_AUDIO_PERF");
++    if (pe && !strcasecmp(pe, "none")) pm = AAUDIO_PERFORMANCE_MODE_NONE;
++    else if (pe && !strcasecmp(pe, "powersave")) pm = AAUDIO_PERFORMANCE_MODE_POWER_SAVING;
++    /* What the stream asks for decides whether the system gives it the fast
++     * path (a small burst, the callback on a SCHED_FIFO thread): AudioFlinger
++     * refuses it to a track that a software effect processes, and the
++     * effects come with the usage (the tablet's Dolby and Qualcomm "volume
++     * listener" effects attach to every media/game session, and its Dolby
++     * DAP sits on the output mix: a1 opened as perf=none, burst 960).
++     *   PS3_AUDIO_USAGE=game|media|sonification|none  (default game;
++     *       sonification = ASSISTANCE_SONIFICATION, the system-sounds stream:
++     *       no media effects, but it follows the system-sounds volume)
++     *   PS3_AUDIO_CONTENT=sonification|music|movie|none (default sonification)
++     *   PS3_AUDIO_SHARE=exclusive   ask for the MMAP path (falls back to shared)
++     *   PS3_AUDIO_FORMAT=i16        16-bit samples (the output's own format) */
++    const char* ue = getenv("PS3_AUDIO_USAGE");
++    const char* ce = getenv("PS3_AUDIO_CONTENT");
++    const char* se = getenv("PS3_AUDIO_SHARE");
++    const char* fe = getenv("PS3_AUDIO_FORMAT");
++    s_aa_i16 = fe && !strcasecmp(fe, "i16");
++    const aaudio_format_t want_fmt = s_aa_i16 ? AAUDIO_FORMAT_PCM_I16 : AAUDIO_FORMAT_PCM_FLOAT;
++    aa.setDirection(b, AAUDIO_DIRECTION_OUTPUT);
++    aa.setSampleRate(b, CELL_AUDIO_SAMPLE_RATE);
++    aa.setChannelCount(b, 2);
++    aa.setFormat(b, want_fmt);
++    aa.setSharingMode(b, se && !strcasecmp(se, "exclusive") ? AAUDIO_SHARING_MODE_EXCLUSIVE : AAUDIO_SHARING_MODE_SHARED);
++    aa.setPerformanceMode(b, pm);
++    if (!(ue && !strcasecmp(ue, "none")))
++        aa.setUsage(b, ue && !strcasecmp(ue, "media") ? AAUDIO_USAGE_MEDIA :
++                       ue && !strcasecmp(ue, "sonification") ? AAUDIO_USAGE_ASSISTANCE_SONIFICATION : AAUDIO_USAGE_GAME);
++    if (!(ce && !strcasecmp(ce, "none")))
++        aa.setContentType(b, ce && !strcasecmp(ce, "music") ? AAUDIO_CONTENT_TYPE_MUSIC :
++                             ce && !strcasecmp(ce, "movie") ? AAUDIO_CONTENT_TYPE_MOVIE : AAUDIO_CONTENT_TYPE_SONIFICATION);
++    aa.setDataCallback(b, aa_data_cb, NULL);
++    aa.setErrorCallback(b, aa_error_cb, NULL);
++    AAudioStream* st = NULL;
++    aaudio_result_t res = aa.openStream(b, &st);
++    aa.builderDelete(b);
++    if (res != AAUDIO_OK || !st) {
++        printf("[cellAudio] AAudio open failed: %s\n", aa.resultText(res));
++        return -1;
++    }
++    if (aa.getSampleRate(st) != CELL_AUDIO_SAMPLE_RATE || aa.getChannelCount(st) != 2 ||
++        aa.getFormat(st) != want_fmt) {
++        printf("[cellAudio] AAudio gave %d Hz %d ch fmt %d, not 48000/2/the format asked for\n",
++               aa.getSampleRate(st), aa.getChannelCount(st), (int)aa.getFormat(st));
++        aa.close(st);
++        return -1;
++    }
++    s_aa_burst = aa.getFramesPerBurst(st);
++    if (s_aa_burst <= 0) s_aa_burst = CELL_AUDIO_BLOCK_SAMPLES;
++    /* The device side holds two bursts (the usual low-latency choice); the
++     * cushion against a late mixer is the ring, sized by the target. Without
++     * the fast path a burst is the system mixer's period (960 frames, 20 ms,
++     * on the tablet): one is enough to start with, and aa_tune adds one each
++     * time the stream reports an xrun. PS3_AUDIO_DEVBUF=n sets the bursts. */
++    { int nb = s_aa_burst >= 480 ? 1 : 2;
++      const char* de = getenv("PS3_AUDIO_DEVBUF"); if (de && *de) { nb = atoi(de); if (nb < 1) nb = 1; if (nb > 8) nb = 8; }
++      aa.setBufferSizeInFrames(st, s_aa_burst * nb); }
++
++    int ms = 16;
++    { const char* t = getenv("PS3_AUDIO_TARGET_MS"); if (t && *t) { ms = atoi(t); if (ms < 4) ms = 4; if (ms > 200) ms = 200; } }
++    const u32 target = (u32)(ms * CELL_AUDIO_SAMPLE_RATE / 1000) + (u32)s_aa_burst;
++    s_q_lo = target > CELL_AUDIO_BLOCK_SAMPLES / 2 ? target - CELL_AUDIO_BLOCK_SAMPLES / 2 : 1;
++    s_q_hi = target + CELL_AUDIO_BLOCK_SAMPLES / 2;
++    s_q_cap = s_q_hi + CELL_AUDIO_BLOCK_SAMPLES * 8u;
++    if (s_q_cap > AA_RING_FRAMES - CELL_AUDIO_BLOCK_SAMPLES) s_q_cap = AA_RING_FRAMES - CELL_AUDIO_BLOCK_SAMPLES;
++
++    int rp = 8;
++    { const char* t = getenv("PS3_AUDIO_REPRIME_MS"); if (t && *t) { rp = atoi(t); if (rp < 0) rp = 0; } }
++    s_aa_reprime = (u32)(rp * CELL_AUDIO_SAMPLE_RATE / 1000);
++    if (rp > 0 && s_aa_reprime < (u32)s_aa_burst) s_aa_reprime = (u32)s_aa_burst;   /* at least one callback's worth */
++    if (s_aa_reprime > s_q_lo) s_aa_reprime = s_q_lo;
++    s_pll_prop = 1;
++
++    atomic_store(&s_aa_rd, 0); atomic_store(&s_aa_wr, 0);
++    s_aa_primed = 0;
++    s_aa_flush = 0;
++    s_aa_prime_need = s_q_lo;
++    s_aa_restart = 0;
++    s_aa_last_xr = 0;
++    if (!s_aa_paused && (res = aa.requestStart(st)) != AAUDIO_OK) {
++        printf("[cellAudio] AAudio start failed: %s\n", aa.resultText(res));
++        aa.close(st);
++        return -1;
++    }
++    if (pm == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY && aa.getPerformanceMode(st) != AAUDIO_PERFORMANCE_MODE_LOW_LATENCY)
++        printf("[cellAudio] AAudio: no fast path for this stream (logcat: \"AUDIO_OUTPUT_FLAG_FAST denied\"; an effect "
++               "on its session or on the output mix does that, see PS3_AUDIO_USAGE)\n");
++    printf("[cellAudio] driver=AAudio (direct) perf=%s share=%s burst=%d buffer=%d/%d target=%d ms + burst "
++           "(queue %u..%u frames, plays again after an underrun at %u)\n",
++           aa.getPerformanceMode(st) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY ? "lowlat" :
++           aa.getPerformanceMode(st) == AAUDIO_PERFORMANCE_MODE_POWER_SAVING ? "powersave" : "none",
++           aa.getSharingMode(st) == AAUDIO_SHARING_MODE_EXCLUSIVE ? "exclusive" : "shared",
++           s_aa_burst, aa.getBufferSizeInFrames(st), aa.getBufferCapacityInFrames(st), ms,
++           (unsigned)s_q_lo, (unsigned)s_q_hi, (unsigned)s_aa_reprime);
++    s_aa_stream = st;
++    return 0;
++}
++
++static void aa_close(void)
++{
++    AAudioStream* st = s_aa_stream;
++    s_aa_stream = NULL;
++    if (st) { aa.requestStop(st); aa.close(st); }
++}
++
++/* Mixer thread: close what is open and try to open a stream again. Without
++ * one the mixer goes on at its own pace (the guest's audio clock must not
++ * stop) and what it mixes is dropped; the next try comes a second later. */
++static void aa_reopen(void)
++{
++    pthread_mutex_lock(&s_aa_lock);
++    s_aa_restart = 0;
++    aa_close();
++    if (aa_open() < 0) s_aa_retry_in = 188;
++    pthread_mutex_unlock(&s_aa_lock);
++}
++
++static u32 aa_queued(void)
++{
++    /* Reopen after a route change, here on the mixer thread. */
++    if (__builtin_expect(s_aa_restart, 0)) aa_reopen();
++    else if (__builtin_expect(!s_aa_stream, 0) && --s_aa_retry_in <= 0) aa_reopen();
++    if (!s_aa_stream) return 0;
++    return aa_ring_queued();
++}
++
++/* Mixer thread, a few times a second: one more burst on the device side each
++ * time the stream counted an xrun since the last look (what Oboe's latency
++ * tuner does), up to eight bursts. */
++static void aa_tune(void)
++{
++    AAudioStream* st = s_aa_stream;
++    if (!st) return;
++    const int xr = aa.getXRunCount(st);
++    if (xr <= s_aa_last_xr) return;
++    s_aa_last_xr = xr;
++    const int cur = aa.getBufferSizeInFrames(st), cap = aa.getBufferCapacityInFrames(st);
++    if (cur + s_aa_burst > cap || cur >= s_aa_burst * 8) return;
++    const int now = aa.setBufferSizeInFrames(st, cur + s_aa_burst);
++    { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
++        printf("[cellAudio] AAudio xrun %d: device buffer %d -> %d frames\n", xr, cur, now); }
++}
++#endif /* __ANDROID__ */
++
++/* The app went to the background (1) or came back (0). On Android with the
++ * direct AAudio stream the device stops pulling, so the ring fills and the
++ * mixer holds at its cap, the same as SDL's paused device. Coming back, the
++ * callback drops what was queued before the pause (it would play late, and
++ * keep the queue ~45 ms over its target until the pacer had drained it) and
++ * starts again from a full cushion. A stream that does not start (lost while
++ * in the background, or still pausing) is reopened by the mixer. */
++void cellAudio_host_pause(int paused)
++{
++#if defined(__ANDROID__)
++    s_aa_paused = paused;
++    if (!s_use_aa) return;
++    pthread_mutex_lock(&s_aa_lock);
++    if (s_aa_stream) {
++        if (paused) {
++            aa.requestPause(s_aa_stream);
++        } else {
++            s_aa_flush = 1;
++            if (aa.requestStart(s_aa_stream) != AAUDIO_OK) s_aa_restart = 1;
++        }
++    }
++    pthread_mutex_unlock(&s_aa_lock);
++#else
++    (void)paused;
++#endif
++}
++
 +/* Case-insensitive strstr (ASCII), for audio_match_device. */
 +static const char* audio_find_nocase(const char* hay, const char* needle)
 +{
@@ -1114,6 +1547,17 @@ index d2f8c671..0e14bd5a 100644
 +
  static int audio_backend_init(void)
  {
++#if defined(__ANDROID__)
++    { const char* e = getenv("PS3_AUDIO_AAUDIO");
++      if (!(e && *e == '0') && aa_load() == 0) {
++          pthread_mutex_lock(&s_aa_lock);
++          const int ok = aa_open() == 0;
++          if (ok) s_use_aa = 1;
++          pthread_mutex_unlock(&s_aa_lock);
++          if (ok) return 0;
++      }
++      if (!(e && *e == '0')) printf("[cellAudio] direct AAudio unavailable, using SDL\n"); }
++#endif
      if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
 +        /* SDL would take SIGINT and SIGTERM for itself and turn them into an
 +         * SDL_QUIT event (with sdl2-compat over SDL3 the audio subsystem
@@ -1123,9 +1567,27 @@ index d2f8c671..0e14bd5a 100644
 +         * environment still wins. */
 +        SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
          if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
-             printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
-             return -1;
-@@ -181,11 +299,18 @@ static int audio_backend_init(void)
+-            printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
+-            return -1;
++            /* If a preferred driver (e.g. aaudio) failed to init, fall back to SDL default. */
++            const char* drv = getenv("SDL_AUDIODRIVER");
++            if (drv && *drv) {
++                printf("[cellAudio] SDL audio init with driver '%s' failed (%s), falling back\n",
++                       drv, SDL_GetError());
++                SDL_SetHintWithPriority(SDL_HINT_AUDIODRIVER, "", SDL_HINT_OVERRIDE);
++                unsetenv("SDL_AUDIODRIVER");
++                if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
++                    printf("[cellAudio] SDL audio fallback init failed: %s\n", SDL_GetError());
++                    return -1;
++                }
++            } else {
++                printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
++                return -1;
++            }
+         }
+     }
+ 
+@@ -181,11 +749,21 @@ static int audio_backend_init(void)
      want.samples  = CELL_AUDIO_BLOCK_SAMPLES;
      want.callback = NULL; /* We'll use SDL_QueueAudio */
  
@@ -1141,11 +1603,61 @@ index d2f8c671..0e14bd5a 100644
          printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
          return -1;
      }
-+    printf("[cellAudio] output: %s\n", dev ? dev : "system default");
++    printf("[cellAudio] driver=%s output=%s freq=%d ch=%d samples=%u (%u bytes)\n",
++           SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
++           dev ? dev : "system default", have.freq, (int)have.channels,
++           (unsigned)have.samples, (unsigned)have.size);
  
      SDL_PauseAudioDevice(s_sdl_audio_dev, 0); /* Start playback */
      return 0;
-@@ -373,7 +498,7 @@ static int audio_backend_room(void)
+@@ -193,6 +771,15 @@ static int audio_backend_init(void)
+ 
+ static void audio_backend_shutdown(void)
+ {
++#if defined(__ANDROID__)
++    if (s_use_aa) {
++        pthread_mutex_lock(&s_aa_lock);
++        aa_close();
++        pthread_mutex_unlock(&s_aa_lock);
++        s_use_aa = 0;
++        return;
++    }
++#endif
+     if (s_sdl_audio_dev) {
+         SDL_CloseAudioDevice(s_sdl_audio_dev);
+         s_sdl_audio_dev = 0;
+@@ -201,6 +788,9 @@ static void audio_backend_shutdown(void)
+ 
+ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+ {
++#if defined(__ANDROID__)
++    if (s_use_aa) { if (s_aa_stream) aa_submit(stereo_samples, num_samples); return; }
++#endif
+     if (s_sdl_audio_dev) {
+         SDL_QueueAudio(s_sdl_audio_dev, stereo_samples,
+                        num_samples * 2 * sizeof(float));
+@@ -217,8 +807,20 @@ static int audio_backend_room(void)
+ 
+ static void audio_backend_wait(void) { SDL_Delay(1); }
+ 
++/* Is a host device open (the pacer steers on its queue)? */
++static int audio_backend_has_device(void)
++{
++#if defined(__ANDROID__)
++    if (s_use_aa) return s_aa_stream != NULL;
++#endif
++    return s_sdl_audio_dev != 0;
++}
++
+ static u32 audio_backend_queued_samples(void)
+ {
++#if defined(__ANDROID__)
++    if (s_use_aa) return aa_queued();
++#endif
+     if (s_sdl_audio_dev) {
+         return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float));
+     }
+@@ -373,7 +975,7 @@ static int audio_backend_room(void)
      if (FAILED(hr)) {
          /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
           * change, sleep, ...): pace on the clock rather than spin. */
@@ -1154,7 +1666,16 @@ index d2f8c671..0e14bd5a 100644
              fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
          return -1;
      }
-@@ -416,7 +541,12 @@ static inline float ld_be_f32(const float* p)
+@@ -402,7 +1004,7 @@ static inline float ld_be_f32(const float* p)
+ {
+     u32 v;
+     memcpy(&v, p, 4);
+-    v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
++    v = __builtin_bswap32(v);
+     float f;
+     memcpy(&f, &v, 4);
+     return f;
+@@ -416,7 +1018,12 @@ static inline float ld_be_f32(const float* p)
   *   PS3_AUDIO_MUTE=1  silence the HOST output only; the title still sees a
   *                     working device and every mix/pacing path runs as normal
   *                     (unlike PS3_NO_AUDIO, which changes what the guest does).
@@ -1168,17 +1689,536 @@ index d2f8c671..0e14bd5a 100644
  static void audio_submit_mix(void)
  {
      { static FILE* _wf = (FILE*)-1;
-@@ -424,6 +554,9 @@ static void audio_submit_mix(void)
+@@ -424,11 +1031,124 @@ static void audio_submit_mix(void)
        if (_wf) { fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); fflush(_wf); } }
      { static int mute = -1; if (mute < 0) mute = getenv("PS3_AUDIO_MUTE") ? 1 : 0;
        if (mute) memset(s_mix_buffer, 0, sizeof(s_mix_buffer)); }
 +    { float gain = cellAudio_host_gain();
-+      if (gain != 1.0f)
-+          for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) s_mix_buffer[i] *= gain; }
++      if (gain != 1.0f) {
++          u32 i = 0;
++#if defined(__aarch64__)
++          const float32x4_t vg = vdupq_n_f32(gain);
++          for (; i + 4u <= CELL_AUDIO_BLOCK_SAMPLES * 2u; i += 4u)
++              vst1q_f32(s_mix_buffer + i, vmulq_f32(vld1q_f32(s_mix_buffer + i), vg));
++#endif
++          for (; i < CELL_AUDIO_BLOCK_SAMPLES * 2u; i++) s_mix_buffer[i] *= gain;
++      } }
      audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
  }
  
-@@ -1101,7 +1234,7 @@ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config)
+-static void audio_mix_one_block(void)
++/* AUDIO_STATS=1: every 5 s, one line about the mixer's pacing and the
++ * host queue, and how many holes each port's writer left. */
++static int s_audio_stats;
++static unsigned s_stat_blocks;         /* blocks mixed since the last line */
++static u8  s_port_had_data[CELL_AUDIO_PORT_MAX];
++static unsigned s_port_holes[CELL_AUDIO_PORT_MAX];
++/* ...and per port: the longest run of empty blocks, how many of the ring's
++ * blocks held data when one was mixed (fewest, and the sum for the mean). */
++static unsigned s_port_zrun[CELL_AUDIO_PORT_MAX], s_port_zrun_max[CELL_AUDIO_PORT_MAX];
++static unsigned s_port_fill_min[CELL_AUDIO_PORT_MAX], s_port_fill_sum[CELL_AUDIO_PORT_MAX],
++                s_port_fill_n[CELL_AUDIO_PORT_MAX];
++
++/* ---------------------------------------------------------------------------
++ * A writer that falls behind (PS3_AUDIO_HOLD_MS, PS3_AUDIO_GUEST_LEAD)
++ *
++ * A title that paces itself on the read index (inFAMOUS's mixer: a periodic
++ * sys_timer, not the notify queue) writes, each tick, every block the device
++ * has consumed since its last one: from its write position up to the block
++ * before the read index, modulo the ring. It keeps the ring full, so what the
++ * device reads is nBlock blocks old (8 blocks = 42.7 ms), and its arithmetic
++ * cannot tell "the device consumed 9 blocks" from "it consumed 1". On the
++ * console the device never laps the writer. Here it can: when the title's
++ * mixer runs slower than real time for a moment (its SPU thread on a 2 GHz
++ * core, a busy frame), the read index passes the write position, the title
++ * writes only the difference modulo the ring, and what plays is a whole ring
++ * of the blocks cleared on the last pass: a 42.7 ms hole for every 8 blocks
++ * of deficit (AUDIO_WAV of inFAMOUS walking on the tablet: holes of exactly
++ * 8 blocks, several a second while the audio SPU was saturated).
++ *
++ *   PS3_AUDIO_HOLD_MS=n     (default 0 = off) The mixer does not go past an
++ *       empty block that follows a filled one: it waits up to n ms for the
++ *       writer, mixing nothing for that port, publishing no new read index
++ *       and, with no other port playing, submitting nothing (the host queue
++ *       covers the wait; past it the device plays silence for exactly as
++ *       long as the writer is late). The read index never laps the writer,
++ *       so a deficit costs its own length and not a ring. Real silence looks
++ *       the same at its first block: that costs one wait of n ms, after
++ *       which empty blocks pass freely until the port has data again.
++ *   PS3_AUDIO_GUEST_LEAD=k  (default 0 = as the firmware: the block mixed is
++ *       the one the read index names) The block mixed is the one written
++ *       k+1 blocks before the published read index, so k blocks stay between
++ *       it and the newest the title may have written: the ring's latency is
++ *       (k+1) blocks, not nBlock. 3 is 21 ms on an 8-block port; the writer
++ *       then has 3 periods to deliver a block, and with HOLD a late one is a
++ *       short wait, not a hole. HOLD alone implies k = nBlock - 2, the
++ *       largest: a writer of this kind never fills the block the read index
++ *       names, so the mixer has to run one ahead of it to be waited on.
++ *
++ * Both apply to 8-block ports only (the smallest ring, which only a writer
++ * that keeps it full can use); a port with more blocks is mixed as before.
++ * Tags and timestamps follow the published index.
++ * -----------------------------------------------------------------------*/
++static long long s_hold_max_ns;        /* 0 = off */
++static int       s_guest_lead;         /* 0 = off */
++static u32 s_port_pub_off[CELL_AUDIO_PORT_MAX];   /* published index - index of the block mixed next */
++static u8  s_port_holding[CELL_AUDIO_PORT_MAX], s_port_seen[CELL_AUDIO_PORT_MAX];
++static unsigned long long s_port_hold_t0[CELL_AUDIO_PORT_MAX];
++static unsigned s_port_holds[CELL_AUDIO_PORT_MAX], s_port_gaveup[CELL_AUDIO_PORT_MAX];
++static unsigned long long s_port_hold_ns[CELL_AUDIO_PORT_MAX];
++static unsigned long long s_mix_now_ns;   /* set by the POSIX mixer loop before each block */
++
++static void audio_guest_cfg(void)
+ {
++#ifndef _WIN32
++    { const char* e = getenv("PS3_AUDIO_HOLD_MS"); int ms = e ? atoi(e) : 0;
++      if (ms < 0) ms = 0; if (ms > 500) ms = 500;
++      s_hold_max_ns = (long long)ms * 1000000ll; }
++#endif
++    { const char* e = getenv("PS3_AUDIO_GUEST_LEAD"); s_guest_lead = e ? atoi(e) : 0;
++      if (s_guest_lead < 0) s_guest_lead = 0; }
++    if (s_hold_max_ns || s_guest_lead)
++        printf("[cellAudio] 8-block ports: hold %lld ms for a late writer, %s\n", s_hold_max_ns / 1000000ll,
++               s_guest_lead ? "PS3_AUDIO_GUEST_LEAD blocks behind the newest" : "6 blocks behind the newest");
++}
++
++static u32 audio_pub_off(u64 nblk)
++{
++    int lead = s_guest_lead;
++    if (nblk != CELL_AUDIO_BLOCK_8) return 0;
++    if (lead <= 0 && s_hold_max_ns > 0) lead = (int)nblk - 2;
++    if (lead <= 0) return 0;
++    if (lead > (int)nblk - 2) lead = (int)nblk - 2;
++    return (u32)(1 + lead);
++}
++
++/* Does the block hold any sample that is not zero? The samples are guest
++ * (big-endian) floats read as host words: the sign is bit 7, and -0.0 is
++ * silence too. */
++static int audio_block_nonzero(const float* src, u32 n)
++{
++    u32 i = 0;
++#if defined(__aarch64__)
++    uint32x4_t acc = vdupq_n_u32(0);
++    for (; i + 4u <= n; i += 4u) acc = vorrq_u32(acc, vld1q_u32((const uint32_t*)(src + i)));
++    if (vmaxvq_u32(vbicq_u32(acc, vdupq_n_u32(0x80u)))) return 1;
++#endif
++    for (; i < n; i++) { u32 v; memcpy(&v, src + i, 4); if (v & ~0x80u) return 1; }
++    return 0;
++}
++
++/* Mixes one block into s_mix_buffer. Returns 0 when there is nothing to
++ * submit: every port that would have played is waiting for its writer. */
++static int audio_mix_one_block(void)
++{
++    int advanced = 0, held = 0;
+     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+ 
+     mutex_lock(&s_audio_mutex);
+@@ -466,6 +1186,28 @@ static void audio_mix_one_block(void)
+         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
+         float* src = port->buffer + block_offset;
+ 
++        /* PS3_AUDIO_HOLD_MS: wait for a writer that is behind (see above). */
++        int nz = -1;
++        if (s_hold_max_ns > 0 && s_port_pub_off[p]) {
++            nz = audio_block_nonzero(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
++            if (!nz && s_port_had_data[p]) {
++                if (!s_port_holding[p]) {
++                    s_port_holding[p] = 1; s_port_seen[p] = 0;
++                    s_port_hold_t0[p] = s_mix_now_ns; s_port_holds[p]++;
++                }
++                if (s_mix_now_ns - s_port_hold_t0[p] < (unsigned long long)s_hold_max_ns) { held++; continue; }
++                s_port_holding[p] = 0; s_port_gaveup[p]++;      /* silence, or a writer too far behind */
++                s_port_hold_ns[p] += s_mix_now_ns - s_port_hold_t0[p];
++            } else if (nz && s_port_holding[p]) {
++                /* It arrived while the mixer waited: taken on the next pass,
++                 * a moment later, so its writer has finished it. */
++                if (!s_port_seen[p]) { s_port_seen[p] = 1; held++; continue; }
++                s_port_holding[p] = 0;
++                s_port_hold_ns[p] += s_mix_now_ns - s_port_hold_t0[p];
++            }
++        }
++        advanced++;
++
+         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
+          * vs which block the read cursor is on -- distinguishes "writer never
+          * writes" from "writer and reader cycle out of phase". */
+@@ -485,6 +1227,30 @@ static void audio_mix_one_block(void)
+                         p, (unsigned long long)port->read_index, block_idx, map);
+             } } }
+ 
++#if defined(__aarch64__)
++        if (nch == 2u) {
++            const float32x4_t vlev = vdupq_n_f32(level);
++            for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES * 2u; s += 4u) {
++                const float32x4_t v = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)(src + s))));
++                const float32x4_t acc = vld1q_f32(s_mix_buffer + s);
++                vst1q_f32(s_mix_buffer + s, vfmaq_f32(acc, v, vlev));
++            }
++        } else if (nch == 8u) {
++            /* 8-channel big-endian float -> stereo downmix using NEON:
++             * ch0=L, ch1=R, ch2=C(0.707), ch3=LFE(0.5), ch4=RL(0.5), ch5=RR(0.5), ch6=SL(0.3), ch7=SR(0.3). */
++            const float32x4_t wl0 = { 1.0f * level, 0.0f, 0.707f * level, 0.5f * level };
++            const float32x4_t wl1 = { 0.5f * level, 0.0f, 0.3f * level,   0.0f };
++            const float32x4_t wr0 = { 0.0f, 1.0f * level, 0.707f * level, 0.5f * level };
++            const float32x4_t wr1 = { 0.0f, 0.5f * level, 0.0f,           0.3f * level };
++            for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
++                const uint8_t* p8 = (const uint8_t*)(src + s * 8u);
++                const float32x4_t a = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p8)));
++                const float32x4_t b = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p8 + 16)));
++                s_mix_buffer[s * 2 + 0] += vaddvq_f32(vfmaq_f32(vmulq_f32(a, wl0), b, wl1));
++                s_mix_buffer[s * 2 + 1] += vaddvq_f32(vfmaq_f32(vmulq_f32(a, wr0), b, wr1));
++            }
++        } else
++#endif
+         for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
+             float left, right;
+             if (nch >= 2) {
+@@ -511,6 +1277,27 @@ static void audio_mix_one_block(void)
+             s_mix_buffer[s * 2 + 1] += right;
+         }
+ 
++        /* AUDIO_STATS: a block the game left empty right after one it filled
++         * (its writer fell behind the read index: a hole in that port). */
++        if (__builtin_expect(s_audio_stats, 0)) {
++            const u32 n = CELL_AUDIO_BLOCK_SAMPLES * nch;
++            if (nz < 0) nz = audio_block_nonzero(src, n);
++            if (!nz && s_port_had_data[p]) s_port_holes[p]++;
++            if (nz) s_port_zrun[p] = 0;
++            else if (++s_port_zrun[p] > s_port_zrun_max[p]) s_port_zrun_max[p] = s_port_zrun[p];
++            /* How many of the ring's blocks hold data now: the writer's lead. */
++            unsigned fill = 0;
++            for (u32 b = 0; b < nblock; b++) {
++                const float* bp = port->buffer + b * n;
++                int any = 0;
++                for (u32 s2 = 0; s2 < n && !any; s2 += 61) any = bp[s2] != 0.0f;
++                fill += (unsigned)any;
++            }
++            if (fill < s_port_fill_min[p]) s_port_fill_min[p] = fill;
++            s_port_fill_sum[p] += fill; s_port_fill_n[p]++;
++        }
++        if (nz >= 0) s_port_had_data[p] = (u8)nz;
++
+         /* Firmware clears a ring-buffer block after consuming it. Besides
+          * preventing stale PCM from replaying when a producer stalls, the
+          * cleared block is an observable consumption signal for producers. */
+@@ -521,16 +1308,26 @@ static void audio_mix_one_block(void)
+          * size directly; an unbounded counter walks beyond the audio buffer. */
+         port->read_index++;
+         if (port->read_idx_addr)
+-            vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
++            vm_write64((u32)port->read_idx_addr, (port->read_index + s_port_pub_off[p]) % nblock);
+     }
+ 
+     mutex_unlock(&s_audio_mutex);
++    if (held && !advanced) return 0;
+ 
+     /* Clip to [-1.0, 1.0] */
+-    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
+-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
++    {
++        u32 i = 0;
++#if defined(__aarch64__)
++        const float32x4_t vlo = vdupq_n_f32(-1.0f), vhi = vdupq_n_f32(1.0f);
++        for (; i + 4u <= CELL_AUDIO_BLOCK_SAMPLES * 2u; i += 4u)
++            vst1q_f32(s_mix_buffer + i, vminq_f32(vmaxq_f32(vld1q_f32(s_mix_buffer + i), vlo), vhi));
++#endif
++        for (; i < CELL_AUDIO_BLOCK_SAMPLES * 2u; i++) {
++            if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
++            if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
++        }
+     }
++    return 1;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -542,13 +1339,21 @@ static void audio_notify_event_queues(void)
+     /* Push the audio-period event (data1 = CELL_AUDIO_EVENT_MIX = 0) to each
+      * registered notify queue, so the game's audio loop (blocked on
+      * sys_event_queue_receive) wakes once per block and writes the next one.
+-     * Resolve the queue by its ipc_key (set via cellAudioSetNotifyEventQueue). */
++     * Cache the resolved queue id to avoid a locked global lookup 187.5x/s. */
+     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
+         if (!s_notify_queues[i].in_use) continue;
+-        uint32_t qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
+-        if (qid)
+-            sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
+-                                       0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0);
++        uint32_t qid = s_notify_queues[i].cached_qid;
++        if (!qid) {
++            qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
++            s_notify_queues[i].cached_qid = qid;
++        }
++        if (qid && sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
++                                              0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0) < 0) {
++            /* Queue may have been recreated under the same key: refresh once. */
++            qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
++            s_notify_queues[i].cached_qid = qid;
++            if (qid) sys_event_queue_push_by_id(qid, s_notify_queues[i].key, 0, 0, 0);
++        }
+     }
+ }
+ 
+@@ -616,36 +1421,172 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+     return 0;
+ }
+ #else
++#define AUDIO_PERIOD_NS    5333333ull   /* 256 / 48000 s */
++#define AUDIO_HOLD_POLL_NS 1000000ull
++
++/* The time to the next block, from the host frames queued just before this
++ * one was mixed. 5.333333 ms on average with no device; with one, shorter
++ * while the queue is under its band and longer while it is over it:
++ *  - in two steps (SDL's queue: 7% either way outside lo..hi), or
++ *  - s_pll_prop (the direct AAudio ring): in proportion to the distance from
++ *    the middle of the band, 6.25% per block of error, at most 7% slower and
++ *    25% faster. Slower is bounded by how long a title's ring may go without
++ *    being read; faster only moves blocks from that ring to the host queue
++ *    sooner (after an underrun, a wait or a resume the cushion is back in
++ *    ~60 ms and not ~250). */
++static unsigned long long audio_pacer_step_ns(u32 queued, int has_device, unsigned long long* blk_mod)
++{
++    const unsigned long long base = AUDIO_PERIOD_NS + ((++*blk_mod % 3ull) == 0ull ? 1ull : 0ull);
++    if (!has_device) return base;
++    if (s_pll_prop) {
++        const long long mid = ((long long)s_q_lo + (long long)s_q_hi) / 2;
++        long long adj = ((long long)queued - mid) * (long long)(AUDIO_PERIOD_NS / 4096ull);
++        const long long lo = -(long long)(AUDIO_PERIOD_NS / 4ull), hi = (long long)(AUDIO_PERIOD_NS * 7ull / 100ull);
++        if (adj < lo) adj = lo;
++        if (adj > hi) adj = hi;
++        return (unsigned long long)((long long)base + adj);
++    }
++    if (queued < s_q_lo) return 4950000ull;   /* ~7% faster to refill gently */
++    if (queued > s_q_hi) return 5700000ull;   /* ~7% slower to trim excess latency */
++    return base;
++}
++
+ static void* audio_mix_thread_func(void* arg)
+ {
+     (void)arg;
++#if defined(__ANDROID__)
++    prctl(PR_SET_NAME, "cellAudio-mix", 0, 0, 0);
++    /* Keep 1 us timer precision (immune to INFAMOUS1_TIMERSLACK_NS=50000) and
++     * real-time audio nice priority so rsx-backend never preempts mixing. */
++    prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
++    setpriority(PRIO_PROCESS, 0, -16);
++#endif
+     printf("[cellAudio] Mixing thread started\n");
++    s_audio_stats = getenv("AUDIO_STATS") ? 1 : 0;
++
++    /* Metronomic 187.5 Hz (5.333333 ms/block) PLL pacer:
++     * - Drives the guest audio SPU at steady 5.33 ms intervals (never bursts
++     *   multiple blocks back-to-back after an OS stall or large device pull,
++     *   which starved the 8-block guest ring and caused crackling/"scans").
++     * - Holds the host queue in its band (audio_pacer_step_ns) by nudging the
++     *   period instead of hard sleeps, cutting latency while preventing
++     *   underruns. */
++    const unsigned long long period_ns = AUDIO_PERIOD_NS;
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    unsigned long long next_ns = (unsigned long long)ts.tv_sec * 1000000000ull
++                               + (unsigned long long)ts.tv_nsec;
++    unsigned long long blk_mod = 0;
++    int was_held = 0;
++    unsigned tune = 0;
++    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) s_port_fill_min[p] = ~0u;
+ 
+-    /* Pace by what the device has actually consumed. The old loop mixed a
+-     * block and then slept a fixed 2-5 ms -- with a block being 256 samples
+-     * (5.33 ms at 48 kHz) that ran the guest's audio clock up to ~2.6x faster
+-     * than real time whenever the queue was short, so the title's producers
+-     * fell behind and the output was chopped garbage. Keep ~4 blocks
+-     * (~21 ms) queued: mix only when the device has drained below that. */
+-    /* Also never run ahead of the wall clock by more than those ~4 blocks:
+-     * with no host device (or one that swallows samples) the queue reads 0
+-     * forever and the device bound alone would spin. */
+-    struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+-    unsigned long long mixed = 0;
+     while (s_mix_thread_running) {
+-        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+-        unsigned long long el_us = (unsigned long long)(now.tv_sec - t0.tv_sec) * 1000000ull
+-                                 + (unsigned long long)((now.tv_nsec - t0.tv_nsec) / 1000);
+-        unsigned long long ahead_us = mixed * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull;
+-        if (audio_backend_queued_samples() >= CELL_AUDIO_BLOCK_SAMPLES * 4 ||
+-            ahead_us > el_us + 4ull * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull) {
+-            usleep(1000);
++        struct timespec now;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        unsigned long long now_ns = (unsigned long long)now.tv_sec * 1000000000ull
++                                  + (unsigned long long)now.tv_nsec;
++        if (next_ns > now_ns) {
++#if defined(__linux__) || defined(__ANDROID__)
++            struct timespec target;
++            target.tv_sec  = (time_t)(next_ns / 1000000000ull);
++            target.tv_nsec = (long)(next_ns % 1000000000ull);
++            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL);
++#else
++            unsigned long long d_ns = next_ns - now_ns;
++            struct timespec req;
++            req.tv_sec  = (time_t)(d_ns / 1000000000ull);
++            req.tv_nsec = (long)(d_ns % 1000000000ull);
++            nanosleep(&req, NULL);
++#endif
++            clock_gettime(CLOCK_MONOTONIC, &now);
++            now_ns = (unsigned long long)now.tv_sec * 1000000000ull
++                   + (unsigned long long)now.tv_nsec;
++        }
++
++        const u32 queued = audio_backend_queued_samples();
++#if defined(__ANDROID__) && AUDIO_BACKEND_SDL2
++        if (s_use_aa && (++tune & 63u) == 0) aa_tune();
++#else
++        (void)tune;
++#endif
++        if (__builtin_expect(s_audio_stats, 0)) {
++            static unsigned long long t0, late_max;
++            static unsigned late2, qmin = ~0u, qmax, qempty;
++            /* A pass that only looked for a late writer's block is not a
++             * period: it does not count as late, nor as a block. */
++            const unsigned long long late = now_ns > next_ns && !was_held ? now_ns - next_ns : 0;
++            if (!t0) t0 = now_ns;
++            if (late > 2000000ull) late2++;
++            if (late > late_max) late_max = late;
++            if (queued < qmin) qmin = queued;
++            if (queued > qmax) qmax = queued;
++            if (queued == 0 && !was_held) qempty++;
++            if (now_ns - t0 >= 5000000000ull) {
++                char hole[256]; int k = 0;
++                hole[0] = 0;
++                for (int p = 0; p < CELL_AUDIO_PORT_MAX && k < 200; p++)
++                    if (s_ports[p].in_use) {
++                        k += snprintf(hole + k, sizeof hole - k, " p%d=%u (longest %u, ring fill %u..%.1f",
++                                      p, s_port_holes[p], s_port_zrun_max[p],
++                                      s_port_fill_min[p] == ~0u ? 0 : s_port_fill_min[p],
++                                      s_port_fill_n[p] ? (double)s_port_fill_sum[p] / s_port_fill_n[p] : 0.0);
++                        if (s_port_pub_off[p] && k < 200)
++                            k += snprintf(hole + k, sizeof hole - k, ", waits %u %.1f ms, gave up %u",
++                                          s_port_holds[p], s_port_hold_ns[p] / 1e6, s_port_gaveup[p]);
++                        if (k < 250) k += snprintf(hole + k, sizeof hole - k, ")");
++                    }
++                unsigned ue = 0, uf = 0, cb = 0, rpm = 0; int xr = -1, dbuf = -1;
++#if defined(__ANDROID__) && AUDIO_BACKEND_SDL2
++                if (s_use_aa) {
++                    ue = atomic_exchange(&s_aa_under_events, 0);
++                    uf = atomic_exchange(&s_aa_under_frames, 0);
++                    cb = atomic_exchange(&s_aa_cb_n, 0);
++                    rpm = atomic_exchange(&s_aa_reprimes, 0);
++                    if (s_aa_stream) { xr = aa.getXRunCount(s_aa_stream); dbuf = aa.getBufferSizeInFrames(s_aa_stream); }
++                }
++#endif
++                fprintf(stderr, "[audio-stats] %.1f blk/s late>2ms %u (max %.1f ms) queue %.1f..%.1f ms empty %u"
++                        " | host underruns %u (%u frames, %u restarts) xrun %d buf %d cb %u | guest holes%s\n",
++                        s_stat_blocks * 1e9 / (double)(now_ns - t0), late2, late_max / 1e6,
++                        (qmin == ~0u ? 0 : qmin) / 48.0, qmax / 48.0, qempty, ue, uf, rpm, xr, dbuf, cb, hole);
++                for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++                    s_port_holes[p] = s_port_zrun_max[p] = s_port_fill_sum[p] = s_port_fill_n[p] = 0;
++                    s_port_holds[p] = s_port_gaveup[p] = 0; s_port_hold_ns[p] = 0;
++                    s_port_fill_min[p] = ~0u;
++                }
++                t0 = now_ns; s_stat_blocks = late2 = qmax = qempty = 0; qmin = ~0u; late_max = 0;
++            }
++        }
++        /* Hard overflow guard (device paused/backgrounded): skip and resync
++         * deadline so we never accumulate catch-up debt. */
++        if (queued >= s_q_cap) {
++            next_ns = now_ns + period_ns;
++            was_held = 0;
++            continue;
++        }
++
++        s_mix_now_ns = now_ns;
++        if (!audio_mix_one_block()) {
++            /* PS3_AUDIO_HOLD_MS: the title's writer is behind and nothing
++             * else plays. Look again in a millisecond; the host queue is
++             * what the device plays meanwhile. */
++            next_ns = now_ns + AUDIO_HOLD_POLL_NS;
++            was_held = 1;
+             continue;
+         }
+-        mixed++;
+-        audio_mix_one_block();
+         audio_submit_mix();
+         audio_notify_event_queues();
++        s_stat_blocks++;
++
++        /* After a wait the period starts over from now: the blocks not mixed
++         * meanwhile are not owed. */
++        if (was_held) { next_ns = now_ns; was_held = 0; }
++        next_ns += audio_pacer_step_ns(queued, audio_backend_has_device(), &blk_mod);
++        /* Never burst after an OS pause / background resume. */
++        if (now_ns > next_ns + 3ull * period_ns) {
++            next_ns = now_ns;
++        }
+     }
+ 
+     printf("[cellAudio] Mixing thread stopped\n");
+@@ -719,6 +1660,7 @@ s32 cellAudioInit(void)
+     memset(s_ports, 0, sizeof(s_ports));
+     memset(s_notify_queues, 0, sizeof(s_notify_queues));
+     mutex_init(&s_audio_mutex);
++    audio_guest_cfg();
+ 
+     if (audio_backend_init() < 0) {
+         printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");
+@@ -835,7 +1777,9 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
+ 
+     port->buffer = (float*)(vm_base + guest_buf);     /* host view of guest buffer */
+     memset(port->buffer, 0, port->buf_size);
+-    vm_write64(guest_ridx, 0);                        /* read index counter (u64, see below) */
++    s_port_pub_off[found] = audio_pub_off(nblk);
++    s_port_had_data[found] = s_port_holding[found] = s_port_seen[found] = 0;
++    vm_write64(guest_ridx, s_port_pub_off[found] % nblk);   /* read index counter (u64, see below) */
+ 
+     port->port_addr     = guest_buf;
+     port->read_idx_addr = guest_ridx;
+@@ -934,8 +1878,9 @@ s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
+         mutex_unlock(&s_audio_mutex);
+         return CELL_AUDIO_ERROR_PARAM;
+     }
+-    u64 t = port->read_index + blockNo - (port->read_index % nblk);
+-    if (blockNo < port->read_index % nblk) t += nblk;
++    const u64 pub = port->read_index + s_port_pub_off[portNum];   /* the index the title sees */
++    u64 t = pub + blockNo - (pub % nblk);
++    if (blockNo < pub % nblk) t += nblk;
+     mutex_unlock(&s_audio_mutex);
+ 
+     vm_write64(tag_ea, t);
+@@ -955,7 +1900,7 @@ s32 cellAudioGetPortTimestamp(u32 portNum, u64 tag, u64* stamp)
+         return CELL_AUDIO_ERROR_PARAM;
+ 
+     mutex_lock(&s_audio_mutex);
+-    u64 global_counter = s_ports[portNum].read_index;
++    u64 global_counter = s_ports[portNum].read_index + s_port_pub_off[portNum];
+     mutex_unlock(&s_audio_mutex);
+     if (tag > global_counter)
+         return CELL_AUDIO_ERROR_TAG_NOT_FOUND;
+@@ -1009,6 +1954,7 @@ s32 cellAudioCreateNotifyEventQueue(u32* id, u64* key)
+     if (slot < 0) { mutex_unlock(&s_audio_mutex); return CELL_AUDIO_ERROR_PARAM; }
+     s_notify_queues[slot].in_use = 1;
+     s_notify_queues[slot].key    = k;
++    s_notify_queues[slot].cached_qid = qid;
+     mutex_unlock(&s_audio_mutex);
+ 
+     vm_write32(id_ea, qid);
+@@ -1032,6 +1978,7 @@ s32 cellAudioSetNotifyEventQueue(u64 key)
+         if (!s_notify_queues[i].in_use) {
+             s_notify_queues[i].in_use = 1;
+             s_notify_queues[i].key = key;
++            s_notify_queues[i].cached_qid = 0;
+             mutex_unlock(&s_audio_mutex);
+             return CELL_OK;
+         }
+@@ -1054,6 +2001,7 @@ s32 cellAudioRemoveNotifyEventQueue(u64 key)
+     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
+         if (s_notify_queues[i].in_use && s_notify_queues[i].key == key) {
+             s_notify_queues[i].in_use = 0;
++            s_notify_queues[i].cached_qid = 0;
+             mutex_unlock(&s_audio_mutex);
+             return CELL_OK;
+         }
+@@ -1101,7 +2049,7 @@ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config)
      vm_write32(cfg + 24, port->buf_size);                                   /* portSize */
      vm_write32(cfg + 28, (u32)port->port_addr);                             /* portAddr */
  
@@ -1187,6 +2227,391 @@ index d2f8c671..0e14bd5a 100644
          fprintf(stderr, "[cellAudio] GetPortConfig(port=%u) status=%s bufEA=0x%08X ridxEA=0x%08X\n",
                  portNum, port->running ? "RUN" : "READY",
                  (u32)port->port_addr, (u32)port->read_idx_addr); }
+diff --git a/libs/audio/tests/test_audio_pacer.c b/libs/audio/tests/test_audio_pacer.c
+new file mode 100644
+index 00000000..86a95dd8
+--- /dev/null
++++ b/libs/audio/tests/test_audio_pacer.c
+@@ -0,0 +1,352 @@
++/* The mixer's pacing and its two rings, without a device or the mixer thread:
++ *  1. the SPSC ring between the mixer and the device callback (Android's
++ *     direct AAudio backend): two threads, every frame arrives once and in
++ *     order; priming, an underrun, starting again, the flush after a pause;
++ *  2. the pacer's step (audio_pacer_step_ns): the queue settles in its band
++ *     against a device that pulls in bursts, with either law;
++ *  3. a title that keeps an 8-block port full from the read index (inFAMOUS's
++ *     scheme) and runs slower than real time for a while: as the firmware
++ *     mixes it the read index laps the writer and whole rings of silence
++ *     play; with PS3_AUDIO_HOLD_MS the same deficit costs its own length and
++ *     nothing written is lost; with PS3_AUDIO_GUEST_LEAD the ring's latency
++ *     is the lead and not the ring.
++ * macOS: clang -std=gnu17 -O1 -I include -I /opt/homebrew/include
++ *   libs/audio/tests/test_audio_pacer.c -L /opt/homebrew/lib -lSDL2
++ *   -Wl,-dead_strip -o /tmp/test_audio_pacer && /tmp/test_audio_pacer
++ */
++#define PS3_AUDIO_RING_TEST 1
++#include "../cellAudio.c"
++#include <assert.h>
++#include <sys/mman.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++uint64_t spu_lockline_mask_range(uint32_t a, uint32_t n) { (void)a; (void)n; return 0; }
++void spu_lockline_lock_mask(uint64_t m) { (void)m; }
++void spu_lockline_unlock_mask(uint64_t m) { (void)m; }
++
++/* ---- 1. the SPSC ring ---------------------------------------------------- */
++#ifndef RING_BLOCKS
++#define RING_BLOCKS 40000     /* -DRING_BLOCKS=400 under -fsanitize=thread */
++#endif
++static _Atomic int s_prod_done;
++
++static void* ring_producer(void* arg)
++{
++    (void)arg;
++    float blk[CELL_AUDIO_BLOCK_SAMPLES * 2];
++    unsigned long long f = 1;
++    for (int b = 0; b < RING_BLOCKS; b++) {
++        while (aa_ring_queued() + CELL_AUDIO_BLOCK_SAMPLES > 4096u) sched_yield();
++        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES; i++, f++) {
++            blk[i * 2] = (float)(f & 0xFFFFFF);
++            blk[i * 2 + 1] = -(float)(f & 0xFFFFFF);
++        }
++        aa_submit(blk, CELL_AUDIO_BLOCK_SAMPLES);
++    }
++    atomic_store(&s_prod_done, 1);
++    return NULL;
++}
++
++static void test_ring(void)
++{
++    float out[2 * 1024];
++    /* Priming: nothing plays until the lower bound is queued. */
++    s_q_lo = 600; s_aa_reprime = 300; s_aa_prime_need = s_q_lo; s_aa_primed = 0;
++    atomic_store(&s_aa_rd, 0); atomic_store(&s_aa_wr, 0);
++    float blk[CELL_AUDIO_BLOCK_SAMPLES * 2];
++    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) blk[i] = 1.0f;
++    aa_submit(blk, CELL_AUDIO_BLOCK_SAMPLES);
++    aa_submit(blk, CELL_AUDIO_BLOCK_SAMPLES);
++    aa_ring_pull(out, 96);
++    assert(out[0] == 0.0f && aa_ring_queued() == 512 && !s_aa_primed);
++    aa_submit(blk, CELL_AUDIO_BLOCK_SAMPLES);
++    aa_ring_pull(out, 96);
++    assert(out[0] == 1.0f && out[191] == 1.0f && aa_ring_queued() == 768 - 96 && s_aa_primed);
++    /* Short: the frames there are, then silence, counted; still playing. */
++    aa_ring_pull(out, 1000);
++    assert(out[2 * 671 + 1] == 1.0f && out[2 * 672] == 0.0f && aa_ring_queued() == 0);
++    assert(atomic_load(&s_aa_under_events) == 1 && atomic_load(&s_aa_under_frames) == 1000 - 672);
++    assert(s_aa_primed);
++    /* Empty: stops until the smaller bound is back. */
++    aa_ring_pull(out, 96);
++    assert(!s_aa_primed && atomic_load(&s_aa_reprimes) == 1);
++    aa_submit(blk, CELL_AUDIO_BLOCK_SAMPLES);
++    aa_ring_pull(out, 96);
++    assert(out[0] == 0.0f && aa_ring_queued() == 256);
++    aa_submit(blk, CELL_AUDIO_BLOCK_SAMPLES);
++    aa_ring_pull(out, 96);
++    assert(out[0] == 1.0f && aa_ring_queued() == 512 - 96);
++    /* After a pause: what was queued is dropped, the full bound applies. */
++    s_aa_flush = 1;
++    aa_ring_pull(out, 96);
++    assert(out[0] == 0.0f && aa_ring_queued() == 0 && !s_aa_primed && s_aa_prime_need == 600);
++    /* PS3_AUDIO_REPRIME_MS=0: an empty ring does not stop the consumer. */
++    s_aa_reprime = 0; s_aa_prime_need = 0;
++    aa_ring_pull(out, 96);
++    assert(s_aa_primed);
++    aa_ring_pull(out, 96);
++    assert(s_aa_primed);
++
++    /* Two threads: every frame once, in order, whatever the pull size. */
++    atomic_store(&s_aa_rd, 0); atomic_store(&s_aa_wr, 0);
++    s_aa_primed = 1; s_aa_reprime = 0; s_aa_prime_need = 0;
++    pthread_t th;
++    assert(pthread_create(&th, NULL, ring_producer, NULL) == 0);
++    unsigned long long want = 1, got = 0;
++    unsigned sz = 1;
++    const unsigned long long total = (unsigned long long)RING_BLOCKS * CELL_AUDIO_BLOCK_SAMPLES;
++    while (got < total) {
++        sz = sz * 7u % 1021u + 1u;
++        aa_ring_pull(out, sz);
++        for (u32 i = 0; i < sz; i++) {
++            if (out[i * 2] == 0.0f && out[i * 2 + 1] == 0.0f) {
++                /* silence only ever follows the frames of this pull */
++                for (u32 k = i; k < sz; k++) assert(out[k * 2] == 0.0f && out[k * 2 + 1] == 0.0f);
++                break;
++            }
++            assert(out[i * 2] == (float)(want & 0xFFFFFF) && out[i * 2 + 1] == -(float)(want & 0xFFFFFF));
++            want++; got++;
++        }
++    }
++    pthread_join(th, NULL);
++    assert(atomic_load(&s_prod_done) && aa_ring_queued() == 0);
++    printf("ring: priming, underrun, restart, flush; %llu frames through two threads in order\n", got);
++}
++
++/* ---- 2. the pacer ---------------------------------------------------------- */
++/* A device that pulls `burst` frames every burst/48000 s from a queue the
++ * pacer fills a block at a time; returns the queue's range once settled. */
++static void run_pacer(int prop, u32 lo, u32 hi, u32 burst, long long start, double drift,
++                      long long* qmin, long long* qmax, double* rate)
++{
++    s_pll_prop = prop; s_q_lo = lo; s_q_hi = hi;
++    double t = 0, next_mix = 0, next_pull = 0;
++    const double pull_dt = burst / (48000.0 * drift);
++    long long q = start, under = 0;
++    unsigned long long bm = 0, blocks = 0;
++    *qmin = 1 << 30; *qmax = -1;
++    while (t < 30.0) {
++        if (next_mix <= next_pull) {
++            t = next_mix;
++            const u32 queued = (u32)(q < 0 ? 0 : q);
++            if (t > 10.0) { if (q < *qmin) *qmin = q; if (q > *qmax) *qmax = q; blocks++; }
++            q += CELL_AUDIO_BLOCK_SAMPLES;
++            next_mix += audio_pacer_step_ns(queued, 1, &bm) / 1e9;
++        } else {
++            t = next_pull;
++            if (q >= (long long)burst) q -= burst; else { if (t > 10.0) under++; q = 0; }
++            next_pull += pull_dt;
++        }
++    }
++    *rate = blocks / 20.0;
++    assert(under == 0);
++}
++
++static void test_pacer(void)
++{
++    unsigned long long bm = 0;
++    /* No device: the nominal period, 5333333.33 ns on average. */
++    unsigned long long sum = 0;
++    for (int i = 0; i < 3000; i++) sum += audio_pacer_step_ns(0, 0, &bm);
++    assert(sum == 3000ull * 5333333ull + 1000ull);
++    /* Two steps (SDL). */
++    s_pll_prop = 0; s_q_lo = 512; s_q_hi = 768;
++    assert(audio_pacer_step_ns(100, 1, &bm) == 4950000ull);
++    assert(audio_pacer_step_ns(900, 1, &bm) == 5700000ull);
++    assert(audio_pacer_step_ns(600, 1, &bm) / 10 == 533333ull);
++    /* Proportional: bounded both ways, monotonic, nominal in the middle. */
++    s_pll_prop = 1; s_q_lo = 832; s_q_hi = 1088;
++    assert(audio_pacer_step_ns(960, 1, &bm) / 10 == 533333ull);
++    assert(audio_pacer_step_ns(960 - 256, 1, &bm) / 1000 == (5333333ull - 5333333ull / 16) / 1000);   /* 6.25% a block */
++    s_q_lo = 1920; s_q_hi = 2176;
++    assert(audio_pacer_step_ns(0, 1, &bm) / 10 == (5333333ull - 5333333ull / 4) / 10);
++    s_q_lo = 832; s_q_hi = 1088;
++    assert(audio_pacer_step_ns(100000, 1, &bm) / 10 == (5333333ull + 5333333ull * 7 / 100) / 10);
++    unsigned long long prev = 0;
++    for (u32 q = 0; q < 4000; q += 16) {
++        const unsigned long long st = audio_pacer_step_ns(q, 1, &bm);
++        assert(st + 1 >= prev);
++        prev = st;
++    }
++    /* Closed loop: from empty and from far too full, a device 0.1% fast and
++     * 0.1% slow, bursts of 96, 192 and 960 frames: no underrun once settled, the
++     * queue within a block and a burst of the band, the long-run rate the
++     * device's. */
++    static const u32 bursts[] = { 96, 192, 960 };    /* 960: the tablet's stream without the fast path */
++    static const double drifts[] = { 0.999, 1.0, 1.001 };
++    for (int prop = 0; prop <= 1; prop++)
++        for (unsigned b = 0; b < 3; b++)
++            for (unsigned d = 0; d < 3; d++)
++                for (int full = 0; full <= 1; full++) {
++                    const u32 target = 768 + bursts[b];
++                    const u32 lo = target - 128, hi = target + 128;
++                    long long qmin, qmax; double rate;
++                    run_pacer(prop, lo, hi, bursts[b], full ? 6000 : 0, drifts[d], &qmin, &qmax, &rate);
++                    assert(qmin >= (long long)lo - 256 - (long long)bursts[b]);
++                    assert(qmax <= (long long)hi + 256 + (long long)bursts[b]);
++                    assert(fabs(rate - 187.5 * drifts[d]) < 0.2);
++                }
++    printf("pacer: both laws settle in the band against 96/192/960-frame bursts and +-0.1%% drift\n");
++}
++
++/* ---- 3. a writer that falls behind ---------------------------------------- */
++/* The title's side, as inFAMOUS's mixer thread does it (func_0055A320): each
++ * tick it reads the published index P and owes every block from its write
++ * position W up to P-1, modulo the ring; W == P reads as "nothing consumed".
++ * A block takes `cost` simulated ns to produce and is written when done. */
++typedef struct {
++    u32 W; int started;
++    u32 owed;                 /* blocks of this tick still to write */
++    unsigned long long busy_until, seq;
++} Title;
++
++enum { NB = 8, NCH = 8, BLK_F = CELL_AUDIO_BLOCK_SAMPLES * NCH };
++
++static void title_write(AudioPortSlot* port, Title* g)
++{
++    float* dst = port->buffer + g->W * BLK_F;
++    g->seq++;
++    const float v = (float)g->seq / 65536.0f;   /* 1, 2, 3... below the clip: the mix shows which block played */
++    u32 be; memcpy(&be, &v, 4); be = __builtin_bswap32(be);
++    for (u32 i = 0; i < BLK_F; i += NCH) memcpy(dst + i, &be, 4);   /* channel 0 only */
++    g->W = (g->W + 1) % NB;
++}
++
++static void title_run(AudioPortSlot* port, Title* g, unsigned long long now, unsigned long long cost)
++{
++    for (;;) {
++        if (g->owed) {
++            if (now < g->busy_until) return;
++            title_write(port, g);
++            g->owed--;
++            if (g->owed) { g->busy_until += cost; continue; }
++        }
++        /* a new tick (the timer's period is far below a block here) */
++        const u32 P = (u32)vm_read64((u32)port->read_idx_addr);
++        if (!g->started) { g->started = 1; g->W = (P + 1) % NB; }
++        const u32 owe = g->W < P ? P - g->W : P + NB - g->W;
++        if (owe >= NB) return;                       /* W == P: "full" */
++        g->owed = owe;
++        g->busy_until = now + cost;
++        if (!g->owed) return;
++    }
++}
++
++typedef struct { unsigned played, zeros, longest, lost, late_max; double wait_ms; } Outcome;
++
++/* 20 s; the writer needs 1.25 periods a block between seconds 5 and 5.5 and
++ * 0.6 otherwise. */
++static Outcome run_title(int hold_ms, int lead, int stall)
++{
++    memset(s_ports, 0, sizeof(s_ports));
++    s_hold_max_ns = (long long)hold_ms * 1000000ll;
++    s_guest_lead = lead;
++    s_audio_stats = 0;
++    vm_write64(0x100, NCH); vm_write64(0x108, NB);
++    assert(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++    assert(cellAudioPortStart(0) == CELL_OK);
++    AudioPortSlot* port = &s_ports[0];
++    Title g; memset(&g, 0, sizeof g);
++    Outcome o; memset(&o, 0, sizeof o);
++    unsigned long long now = 0, next = 0, last_seq = 0, run = 0;
++    const unsigned long long end = 20000000000ull;
++    int waited = 0;
++    while (now < end) {
++        /* the title runs in 0.1 ms steps up to the mixer's next pass */
++        for (; now < next; now += 100000ull) {
++            const int slow = stall && now >= 5000000000ull && now < 5500000000ull;
++            title_run(port, &g, now, slow ? AUDIO_PERIOD_NS * 5 / 4 : AUDIO_PERIOD_NS * 6 / 10);
++        }
++        s_mix_now_ns = now;
++        if (!audio_mix_one_block()) { next = now + AUDIO_HOLD_POLL_NS; o.wait_ms += 1.0; waited = 1; continue; }
++        if (waited) { next = now; waited = 0; }
++        next += AUDIO_PERIOD_NS;
++        if (now < 1000000000ull) continue;           /* start-up */
++        const unsigned long long seq = (unsigned long long)(s_mix_buffer[0] * 65536.0f + 0.5f);
++        o.played++;
++        if (seq == 0) { o.zeros++; if (++run > o.longest) o.longest = (unsigned)run; continue; }
++        run = 0;
++        if (last_seq && seq != last_seq + 1) o.lost += (unsigned)(seq - last_seq - 1);
++        last_seq = seq;
++        if (g.seq - seq > o.late_max) o.late_max = (unsigned)(g.seq - seq);
++    }
++    assert(cellAudioPortStop(0) == CELL_OK && cellAudioPortClose(0) == CELL_OK);
++    return o;
++}
++
++static void test_title(void)
++{
++    /* A writer that keeps up: nothing missing in any mode, and the ring's
++     * latency is what the mode says (blocks written after the one played). */
++    Outcome a = run_title(0, 0, 0), b = run_title(32, 0, 0), c = run_title(32, 3, 0), d = run_title(0, 3, 0);
++    assert(a.zeros == 0 && a.lost == 0 && a.late_max == 7);
++    assert(b.zeros == 0 && b.lost == 0 && b.late_max == 6 && b.wait_ms == 0);
++    assert(c.zeros == 0 && c.lost == 0 && c.late_max == 3 && c.wait_ms == 0);
++    assert(d.zeros == 0 && d.lost == 0 && d.late_max == 3);
++    /* Half a second at 80% of real time (a deficit of ~19 blocks). As the
++     * firmware mixes it: the read index laps the writer, whole rings play
++     * empty. */
++    Outcome s0 = run_title(0, 0, 1);
++    assert(s0.zeros >= 16 && s0.longest >= 7);
++    /* Held: the mixer waits for each late block. Nothing the title wrote is
++     * skipped, no empty block is mixed, and the time waited is the deficit. */
++    Outcome s1 = run_title(32, 0, 1), s2 = run_title(32, 3, 1);
++    assert(s1.zeros == 0 && s1.lost == 0);
++    assert(s2.zeros == 0 && s2.lost == 0);
++    assert(s1.wait_ms > 40 && s1.wait_ms < 140 && s2.wait_ms > 60 && s2.wait_ms < 160);
++    printf("title: on time 0 holes (latency 7 / 6 / 3 blocks); 0.5 s at 80%%: firmware %u empty blocks "
++           "(longest run %u), held %u (waited %.0f ms), held with lead 3 %u (waited %.0f ms)\n",
++           s0.zeros, s0.longest, s1.zeros, s1.wait_ms, s2.zeros, s2.wait_ms);
++
++    /* Real silence: one wait of the hold time, then empty blocks pass. */
++    memset(s_ports, 0, sizeof(s_ports));
++    s_hold_max_ns = 32000000ll; s_guest_lead = 0;
++    assert(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK && cellAudioPortStart(0) == CELL_OK);
++    AudioPortSlot* port = &s_ports[0];
++    assert(vm_read64((u32)port->read_idx_addr) == 7);          /* one behind the block mixed */
++    float one = 1.0f; u32 be; memcpy(&be, &one, 4); be = __builtin_bswap32(be);
++    memcpy(port->buffer, &be, 4);
++    s_mix_now_ns = 0;
++    assert(audio_mix_one_block() == 1 && port->read_index == 1);
++    unsigned waits = 0;
++    for (unsigned long long t = 1; t <= 40; t++) {
++        s_mix_now_ns = t * 1000000ull;
++        if (!audio_mix_one_block()) waits++;
++    }
++    assert(waits == 32 && port->read_index == 1 + 8 && s_port_gaveup[0] == 1);
++    /* ...and tags follow the published index. */
++    assert(cellAudioGetPortBlockTag(0, 0, (void*)0x300) == CELL_OK);
++    assert(vm_read64(0x300) == 16);                             /* published 9 + 7 = 16: block 0 is the next */
++    assert(cellAudioGetPortBlockTag(0, 3, (void*)0x300) == CELL_OK && vm_read64(0x300) == 19);
++    /* A 16-block port is mixed as the firmware does. */
++    vm_write64(0x108, 16);
++    assert(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++    assert(s_port_pub_off[1] == 0 && vm_read64((u32)s_ports[1].read_idx_addr) == 0);
++    printf("title: silence costs one wait; a 16-block port is untouched\n");
++}
++
++int main(int argc, char** argv)
++{
++    /* "ring": the two-thread part alone (for -fsanitize=thread, where the
++     * 4 GB guest arena of the rest is slow). */
++    if (argc > 1 && !strcmp(argv[1], "ring")) { test_ring(); return 0; }
++    vm_base = mmap(NULL, 0x100000000ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    assert(vm_base != MAP_FAILED);
++    mutex_init(&s_audio_mutex);
++    s_audio_initialized = 1;
++    test_ring();
++    test_pacer();
++    test_title();
++    munmap(vm_base, 0x100000000ULL);
++    puts("audio pacer: all passed");
++    return 0;
++}
+diff --git a/libs/audio/tests/test_audio_ring.c b/libs/audio/tests/test_audio_ring.c
+index b6252c94..9570e76f 100644
+--- a/libs/audio/tests/test_audio_ring.c
++++ b/libs/audio/tests/test_audio_ring.c
+@@ -1,10 +1,11 @@
+ /* Exercise the real mixer across ring wraps, without starting a device/thread.
+- * macOS: clang -std=gnu17 -I include -I /opt/homebrew/include
++ * macOS: clang -std=gnu17 -O1 -I include -I /opt/homebrew/include
+  *   libs/audio/tests/test_audio_ring.c -L /opt/homebrew/lib -lSDL2
+  *   -Wl,-dead_strip -o /tmp/test_audio_ring && /tmp/test_audio_ring
+  */
+ #include "../cellAudio.c"
+ #include <assert.h>
++#include <sys/mman.h>
+ 
+ uint8_t* vm_base;
+ uint32_t ppu_vm_size;
+@@ -16,6 +17,9 @@ int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
+ void spu_coh_notify_write(uint32_t a) { (void)a; }
+ void spu_lockline_lock(void) {}
+ void spu_lockline_unlock(void) {}
++uint64_t spu_lockline_mask_range(uint32_t a, uint32_t n) { (void)a; (void)n; return 0; }
++void spu_lockline_lock_mask(uint64_t m) { (void)m; }
++void spu_lockline_unlock_mask(uint64_t m) { (void)m; }
+ 
+ int main(void)
+ {
 diff --git a/libs/audio/tests/test_audio_settings.c b/libs/audio/tests/test_audio_settings.c
 new file mode 100644
 index 00000000..41bae2de
@@ -73918,7 +75343,7 @@ index d756b8d6..dcb2e167 100644
      ReleaseSRWLockShared(&s_live_ctx_lock);
      ctx->gpr[3] = 0;
 diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
-index 18245fc1..ac713024 100644
+index 18245fc1..0bf3fef8 100644
 --- a/runtime/syscalls/sys_event.c
 +++ b/runtime/syscalls/sys_event.c
 @@ -3,6 +3,7 @@
@@ -73938,16 +75363,19 @@ index 18245fc1..ac713024 100644
              void* fr[48]; unsigned short n=RtlCaptureStackBackTrace(0,48,fr,0);
              char* base=(char*)GetModuleHandleA(0);
              char ln[1000]; int p=snprintf(ln,sizeof ln,"[Q23STACK q=%u] host RVAs:",queue_id);
-@@ -569,7 +570,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
+@@ -569,7 +570,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
      ctx->gpr[5] = evt.data1;
      ctx->gpr[6] = evt.data2;
      ctx->gpr[7] = evt.data3;
 -    { static int _r=0; if (getenv("PS3_EVT_RECV_TRACE") && __atomic_fetch_add(&_r, 1, __ATOMIC_RELAXED)<60) fprintf(stderr,
-+    { static int _r=0; if (getenv("PS3_EVT_RECV_TRACE") && PS3_LOG_FIRST(_r, 60)) fprintf(stderr,
++    /* Looked up once: getenv on every receive was 11% of the samples of
++     * inFAMOUS's audio tick thread (simpleperf, p9e1). */
++    { static int _r=0; static int _on=-1; if (_on < 0) _on = getenv("PS3_EVT_RECV_TRACE") != NULL;
++      if (_on && PS3_LOG_FIRST(_r, 60)) fprintf(stderr,
          "[RECV] q=%u source=0x%llX data1=0x%llX data2=0x%llX\n", queue_id,
          (unsigned long long)evt.source, (unsigned long long)evt.data1,
          (unsigned long long)evt.data2); }
-@@ -596,7 +597,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
+@@ -596,7 +600,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
                            _sel = !e ? 1 : (strcmp(e, "all") == 0 ? -1 : atoi(e)); }
      if (_sel == -1 || (int)queue_id == _sel) {
          static int _r = 0;
@@ -73956,7 +75384,7 @@ index 18245fc1..ac713024 100644
              fprintf(stderr, "[evt] q=%u receive RETURNED to tid=%llu: src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX (qcount now %u)\n",
                      queue_id,
                      (unsigned long long)ctx->thread_id, (unsigned long long)evt.source,
-@@ -1175,9 +1176,9 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+@@ -1175,9 +1179,9 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
      uint64_t bitpat     = LV2_ARG_U64(ctx, 1);
      uint32_t mode       = LV2_ARG_U32(ctx, 2);
      uint32_t result_addr = LV2_ARG_PTR(ctx, 3);
@@ -73968,7 +75396,7 @@ index 18245fc1..ac713024 100644
      /* SPU-completion shim (targeted): the main thread spins in func_003319D0 until
       * *(r29+0x24) (a completion counter the SPU would increment) reaches the target
       * *(r29). Since we don't yet run the SPU workload, satisfy that counter so the
-@@ -1190,7 +1191,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+@@ -1190,7 +1194,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
          uint32_t obj = (uint32_t)ctx->gpr[29];
          uint8_t* tgt = (uint8_t*)vm_to_host(obj);
          uint8_t* cur = (uint8_t*)vm_to_host(obj + 0x24);
@@ -73977,7 +75405,7 @@ index 18245fc1..ac713024 100644
              fprintf(stderr, "[evt] SPU-completion shim: flag=%u r29=0x%08X target=%02X%02X%02X%02X cur=%02X%02X%02X%02X -> satisfied\n",
                      flag_id, obj, tgt[0],tgt[1],tgt[2],tgt[3], cur[0],cur[1],cur[2],cur[3]);
          cur[0]=tgt[0]; cur[1]=tgt[1]; cur[2]=tgt[2]; cur[3]=tgt[3];
-@@ -1198,7 +1199,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+@@ -1198,7 +1202,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
      }
  
      if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX) {
@@ -73986,7 +75414,7 @@ index 18245fc1..ac713024 100644
          return (int64_t)(int32_t)CELL_ESRCH;
      }
  
-@@ -1209,13 +1210,13 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+@@ -1209,13 +1213,13 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
       * real render code. Diagnostic only; identifies whether the spin is the gate. */
      { static _Atomic int s_f = -1; if (s_f < 0) s_f = getenv("PS3_EVF_OK_IF_MISSING") ? 1 : 0;
        if (s_f && !g_sys_event_flags[flag_id-1].active) {
@@ -74002,7 +75430,7 @@ index 18245fc1..ac713024 100644
              uint32_t r29=(uint32_t)ctx->gpr[29], r30=(uint32_t)ctx->gpr[30], r31=(uint32_t)ctx->gpr[31], r3g=(uint32_t)ctx->gpr[3];
              fprintf(stderr,"[evt] flag_wait flag=%u NOT ACTIVE -> ESRCH; r3=0x%08X r29=0x%08X r30=0x%08X r31=0x%08X\n", flag_id, r3g, r29, r30, r31);
              /* dump the loop's likely counter object (r29-relative, like the flag=1000 shim's *(r29)/*(r29+0x24)) */
-@@ -1236,7 +1237,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+@@ -1236,7 +1240,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
  #endif
          return (int64_t)(int32_t)CELL_ESRCH;
      }
@@ -74011,7 +75439,7 @@ index 18245fc1..ac713024 100644
  
      if (bitpat == 0)
          return (int64_t)(int32_t)CELL_EINVAL;
-@@ -1248,7 +1249,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+@@ -1248,7 +1252,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
       * identifies the gate. */
      { static _Atomic int s_fe = -1; if (s_fe < 0) s_fe = getenv("PS3_EVF_FORCE") ? 1 : 0;
        if (s_fe && f->active && !flag_check(f->pattern, bitpat, mode)) {
@@ -74020,7 +75448,7 @@ index 18245fc1..ac713024 100644
              fprintf(stderr, "[evt] PS3_EVF_FORCE: force-satisfy flag=%u bits=0x%llX mode=%u\n",
                      flag_id, (unsigned long long)bitpat, mode);
  #ifdef _WIN32
-@@ -1426,7 +1427,7 @@ int64_t sys_event_flag_set(ppu_context* ctx)
+@@ -1426,7 +1430,7 @@ int64_t sys_event_flag_set(ppu_context* ctx)
      uint32_t flag_id = LV2_ARG_U32(ctx, 0);
      uint64_t bitpat  = LV2_ARG_U64(ctx, 1);
  
@@ -74490,7 +75918,7 @@ index 79a9ef2c..b48a6baf 100644
                      sem_id, s->value, count, s->max_value); }
          LeaveCriticalSection(&s->value_lock);
 diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
-index 877b6321..76e2c4e8 100644
+index 877b6321..80fef9ed 100644
 --- a/runtime/syscalls/sys_timer.c
 +++ b/runtime/syscalls/sys_timer.c
 @@ -3,10 +3,13 @@
@@ -74640,6 +76068,74 @@ index 877b6321..76e2c4e8 100644
      if (usec > 0) {
          struct timespec ts;
          ts.tv_sec  = (time_t)(usec / 1000000);
+@@ -377,11 +473,67 @@ static DWORD WINAPI timer_thread_proc(LPVOID param)
+     return 0;
+ }
+ #else
++/* PS3_TIMER_ABS=0: a periodic timer waits one period from whenever it last
++ * woke, as before. Default (Linux and Android; elsewhere always as before):
++ * its deadlines are start + k * period on CLOCK_MONOTONIC. The relative wait
++ * made every period longer by the wake-up latency and the time to post the
++ * event, so a 5333 us timer (a title's audio thread: inFAMOUS paces its mixer
++ * with one, against the read index of its port) ticked a few percent slow
++ * and, some ticks, found two blocks consumed where the console has one; and
++ * it waited on CLOCK_REALTIME, which the system may step. A timer that falls
++ * more than a period behind (the process was stopped) skips the periods it
++ * missed: one event, not a burst. */
++#if defined(__linux__) || defined(__ANDROID__)
++static int timer_abs_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3_TIMER_ABS"); on = !(e && *e == '0'); }
++    return on;
++}
++#endif
++
+ static void* timer_thread_proc(void* param)
+ {
+     sys_timer_info* t = (sys_timer_info*)param;
+ 
+     pthread_mutex_lock(&t->mtx);
++#if defined(__linux__) || defined(__ANDROID__)
++    if (timer_abs_on()) {
++        /* Sleeps to an absolute deadline rather than on t->cv, which waits
++         * on CLOCK_REALTIME; sys_timer_stop's flag is looked at on every
++         * wake, and no sleep is longer than 50 ms. */
++        struct timespec ts;
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        const uint64_t period_ns = t->period_usec * 1000ull;
++        uint64_t next = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + period_ns;
++        pthread_mutex_unlock(&t->mtx);
++        for (;;) {
++            struct timespec dl;
++            dl.tv_sec  = (time_t)(next / 1000000000ull);
++            dl.tv_nsec = (long)(next % 1000000000ull);
++            /* Sleeps of 50 ms at most, so a stop is never waited on longer. */
++            for (;;) {
++                if (__atomic_load_n(&t->stop_flag, __ATOMIC_RELAXED)) return NULL;
++                clock_gettime(CLOCK_MONOTONIC, &ts);
++                const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++                if (now >= next) break;
++                if (next - now > 50000000ull) {
++                    const uint64_t mid = now + 50000000ull;
++                    struct timespec m = { (time_t)(mid / 1000000000ull), (long)(mid % 1000000000ull) };
++                    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &m, NULL);
++                } else {
++                    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &dl, NULL);
++                }
++            }
++            if (__atomic_load_n(&t->stop_flag, __ATOMIC_RELAXED)) return NULL;
++            timer_send_event(t);
++            clock_gettime(CLOCK_MONOTONIC, &ts);
++            const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++            next += period_ns;
++            if (now > next + period_ns) next = now + period_ns;
++        }
++    }
++#endif
+     while (!t->stop_flag) {
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
 diff --git a/tests/conformance/ppu/README.md b/tests/conformance/ppu/README.md
 index 6a9cd128..b35b6512 100644
 --- a/tests/conformance/ppu/README.md

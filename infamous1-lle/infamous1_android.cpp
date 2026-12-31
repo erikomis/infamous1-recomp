@@ -309,6 +309,18 @@ static cpu_set_t s_rsx_cpus, s_spu_cpus, s_audio_spu_cpus;
 static std::atomic<bool> s_place_ready{false};
 static bool s_have_rsx_cpus, s_have_spu_cpus, s_have_audio_spu_cpus;
 static int s_audio_spu = -1;
+/* INFAMOUS1_AUDIO_HOST_CPUS=<set>: where the host's audio threads run (the
+ * cellAudio mixer, the device's callback thread: every thread with "audio" in
+ * its name). Unset: with the other threads, on every core but the prime one.
+ * "slow" is what they had before: the two 2.0 GHz cores, which the audio SPU
+ * thread (85% of one, walking) and rsx-backend now keep busy. The mixer wakes
+ * 187 times a second for ~70 us and has to be on time: there, at nice -16, it
+ * woke more than 2 ms late up to 95 times in 5 s and up to 10 ms late (run
+ * s1), and every late pass is a block the device may not get. It costs 1.4%
+ * of a core, so where it runs does not matter to the frame; that an idle
+ * core is among its cores does. */
+static cpu_set_t s_audio_host_cpus;
+static bool s_have_audio_host_cpus;
 
 /* INFAMOUS1_SPU_PLACE_TID=1 (default 0 = as before). inFAMOUS runs two SPU
  * thread groups: 0x1000, the five WWS job workers (the visibility, e8de and
@@ -520,6 +532,7 @@ static bool place_init(void)
         parse_set("INFAMOUS1_AUDIO_SPU_CPUS", &s_audio_spu_cpus);
         s_have_audio_spu_cpus = true;
     }
+    s_have_audio_host_cpus = parse_set("INFAMOUS1_AUDIO_HOST_CPUS", &s_audio_host_cpus);
     /* Where the other threads (the SPUs) run, INFAMOUS1_REST_CPUS: unset, every
      * core but the prime one(s); "all", every core; "fast", every core but the
      * slow ones, prime included; "noslow", neither prime nor slow. Once the
@@ -673,13 +686,16 @@ static void* place_loop(void*)
                 }
                 comm[strcspn(comm, "\n")] = 0;
                 const bool audio = strstr(comm, "Audio") || strstr(comm, "audio");
-                const cpu_set_t* set = audio ? &s_slow_cpus : &s_other_cpus;
+                const cpu_set_t* set = audio ? (s_have_audio_host_cpus ? &s_audio_host_cpus : &s_other_cpus)
+                                     : &s_other_cpus;
                 /* A thread with a set of its own (INFAMOUS1_RSX_CPUS and the
                  * like; none by default). */
                 const char* what = "";
                 if (const cpu_set_t* own = place_special(tid, &what)) set = own;
                 if (ndone < MAXT) done[ndone++] = tid;
                 sched_setaffinity(tid, sizeof *set, set);
+                if (audio)
+                    fprintf(stderr, "[android] thread placement: %d '%s' (host audio) -> %d core(s)\n", tid, comm, CPU_COUNT(set));
             }
             closedir(d);
         }
@@ -864,6 +880,10 @@ static void perf_shutdown(void)
     s_adpf_mgr = nullptr;
 }
 
+/* cellAudio.c: with the direct AAudio stream, stop and restart the device
+ * (SDL used to pause its own device here). */
+extern "C" void cellAudio_host_pause(int paused);
+
 static int lifecycle_watch(void*, SDL_Event* ev)
 {
     if (!ev) return 1;
@@ -872,10 +892,12 @@ static int lifecycle_watch(void*, SDL_Event* ev)
     case SDL_APP_TERMINATING:
         infamous1_android_set_turbo(0);
         adpf_reset_clock();
+        cellAudio_host_pause(1);
         break;
     case SDL_APP_DIDENTERFOREGROUND:
         infamous1_android_set_turbo(1);
         adpf_reset_clock();
+        cellAudio_host_pause(0);
         break;
     default:
         break;
