@@ -59559,7 +59559,7 @@ index 00000000..80b4ff3f
 +
 +#endif /* PPU_LEAN_H */
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index 11c34709..2d7550c0 100644
+index 11c34709..6972efd9 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -20,13 +20,17 @@
@@ -59707,7 +59707,7 @@ index 11c34709..2d7550c0 100644
      vm_inline_ok = !d;   /* ppu_recomp.h inline loads: only with no diagnostic armed */
      return d;
  }
-@@ -1617,6 +1657,414 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
+@@ -1617,6 +1657,485 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
          }                                                                     \
      } while (0)
  
@@ -59774,6 +59774,7 @@ index 11c34709..2d7550c0 100644
 + * next completion of a burst is caught in WFE, not by another sleep). Burns
 + * no power to speak of in WFE, but the scheduler counts the time as busy. */
 +static unsigned long long s_wfe_passes;
++static unsigned long long s_near_passes;   /* PPU_WAIT_PRED_NEAR */
 +static inline void ppu_wfe_pass(uint32_t ea)
 +{
 +#if defined(__aarch64__)
@@ -59796,6 +59797,10 @@ index 11c34709..2d7550c0 100644
 +    (void)ea;
 +#endif
 +}
++
++/* PPU_WAIT_PRED: the predicate of the pause in progress on this thread
++ * (ppu_spin_pause_on_min16 sets it around ppu_spin_pause_on), 0 = none. */
++static PPU_THREAD_LOCAL uint32_t t_pause_pred;
 +
 +/* PPU_CHAIN_STATS: the body; ppu_spin_pause_on (below it) times it. */
 +static void ppu_spin_pause_on_body(uint32_t ea)
@@ -59885,7 +59890,46 @@ index 11c34709..2d7550c0 100644
 +                f_last = plw_now_ns();
 +                return;
 +            }
-+            const int r = plw_wait(ea, vm_base + ea, fx);
++            /* PPU_WAIT_PRED_NEAR=k (default 0 = off): a job-list wait with at
++             * most k lanes still below its target waits in WFE on the line
++             * (up to PPU_WAIT_PRED_NEAR_US, default 200) instead of the futex:
++             * the last completion is caught without the wake-up's latency. */
++            if (const uint32_t pr = t_pause_pred) {
++                static std::atomic<int> s_near{-1};
++                static std::atomic<int64_t> s_near_ns{200000};
++                int nk = s_near.load(std::memory_order_relaxed);
++                if (__builtin_expect(nk < 0, 0)) {
++                    const char* e = getenv("PPU_WAIT_PRED_NEAR");
++                    const char* u = getenv("PPU_WAIT_PRED_NEAR_US");
++                    nk = e && *e ? atoi(e) : 0;
++                    nk = nk < 0 ? 0 : nk > 7 ? 7 : nk;
++#if !(defined(__aarch64__) && defined(__linux__))
++                    nk = 0;
++#else
++                    if (!(getauxval(AT_HWCAP) & HWCAP_EVTSTRM)) nk = 0;
++#endif
++                    long long us = u && *u ? atoll(u) : 200;
++                    us = us < 10 ? 10 : us > 2000 ? 2000 : us;
++                    s_near_ns.store(us * 1000, std::memory_order_relaxed);
++                    int was = -1;
++                    if (s_near.compare_exchange_strong(was, nk) && nk)
++                        fprintf(stderr, "[ppu-wait] PPU_WAIT_PRED_NEAR=%d: WFE (up to %lld us) when that many lanes are left\n", nk, us);
++                }
++                if (nk) {
++                    static thread_local int64_t n_first = 0, n_last = 0;
++                    const int b = plw_pred_behind(pr, vm_base + ea);
++                    if (b && b <= nk) {
++                        if (fnow - n_last > 300000) n_first = fnow;
++                        if (fnow - n_first < s_near_ns.load(std::memory_order_relaxed)) {
++                            ppu_wfe_pass(ea);
++                            f_last = n_last = plw_now_ns();
++                            __atomic_fetch_add(&s_near_passes, 1ull, __ATOMIC_RELAXED);
++                            return;
++                        }
++                    }
++                }
++            }
++            const int r = plw_wait_pred(ea, vm_base + ea, fx, t_pause_pred);
 +            if (r) {
 +                fnow = r == 1 ? plw_now_ns() : fnow;
 +                f_last = fnow;
@@ -59903,9 +59947,11 @@ index 11c34709..2d7550c0 100644
 +                    const unsigned long long tn = __atomic_exchange_n(&g_plw.ns_slept, 0ull, __ATOMIC_RELAXED);
 +                    const unsigned long long sk = __atomic_exchange_n(&g_plw.n_wake_skip, 0ull, __ATOMIC_RELAXED);
 +                    const unsigned long long wf = __atomic_exchange_n(&s_wfe_passes, 0ull, __ATOMIC_RELAXED);
++                    const unsigned long long ps = __atomic_exchange_n(&g_plw.n_pred_skip, 0ull, __ATOMIC_RELAXED);
++                    const unsigned long long np = __atomic_exchange_n(&s_near_passes, 0ull, __ATOMIC_RELAXED);
 +                    fprintf(stderr, "[ppu-wait] last 10 s: %llu sleeps (%.1f ms in all, %.1f us each) | %llu ended by an SPU write | %llu by the timeout | %llu pauses ran on, bytes moved | %llu without a slot | %llu wakes sent by SPU writers"
-+                                    " | %llu not sent, waiter already woken (PPU_WAIT_FUTEX_WAKE1) | %llu WFE passes (PPU_WAIT_WFE_US)\n",
-+                            sl, (double)tn / 1e6, sl ? (double)tn / 1e3 / (double)sl : 0.0, wk, to, ro, ns, wc, sk, wf);
++                                    " | %llu not sent, waiter already woken (PPU_WAIT_FUTEX_WAKE1) | %llu WFE passes (PPU_WAIT_WFE_US) | %llu not sent, poll would still fail (PPU_WAIT_PRED) | %llu near-WFE passes (PPU_WAIT_PRED_NEAR)\n",
++                            sl, (double)tn / 1e6, sl ? (double)tn / 1e3 / (double)sl : 0.0, wk, to, ro, ns, wc, sk, wf, ps, np);
 +                }
 +                return;
 +            }
@@ -60119,10 +60165,35 @@ index 11c34709..2d7550c0 100644
 +
 +extern "C" void ppu_spin_pause(void) { ppu_spin_pause_on(0); }
 +
++/* PPU_WAIT_PRED=1 (default 0): ppu_spin_pause_on for a WWS job-list wait
++ * whose poll is "min of the seven u16 at ea+2..ea+14 >= target" (inFAMOUS
++ * func_00420AD8 -> func_0041DEC8; the port's tools/apply_ppu_hooks.py puts
++ * this call at its back-edge). With PPU_WAIT_FUTEX the SPU writers then wake
++ * the sleeping PPU thread only when that test holds, instead of on each job
++ * completion (6-7 k wakes a second walking, ~200 a wait, p1 2026-12-31).
++ * Off, or without the futex wait, it is ppu_spin_pause_on(ea) exactly. The
++ * guest's own poll still decides; nothing guest-visible changes. */
++extern "C" void ppu_spin_pause_on_min16(uint32_t ea, uint32_t target)
++{
++    static std::atomic<int> s_on{-1};
++    int on = s_on.load(std::memory_order_relaxed);
++    if (__builtin_expect(on < 0, 0)) {
++        const char* e = getenv("PPU_WAIT_PRED");
++        on = (e && e[0] == '1') ? 1 : 0;
++        int was = -1;
++        if (s_on.compare_exchange_strong(was, on) && on)
++            fprintf(stderr, "[ppu-wait] PPU_WAIT_PRED=1: job-list waits wake on their own test (min16 >= target)\n");
++    }
++    if (!on) { ppu_spin_pause_on(ea); return; }
++    t_pause_pred = 0x10000u | (target & 0xFFFFu);
++    ppu_spin_pause_on(ea);
++    t_pause_pred = 0;
++}
++
  extern "C" {
  /* PPU_RWATCH=<hex>[,len] -- see the note in vm_read8. */
  static inline void ppu_rwatch_hit(uint32_t a, int width, void* ra)
-@@ -1783,7 +2231,7 @@ uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0;
+@@ -1783,7 +2302,7 @@ uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0;
       * consumption; print the ORIGINAL truncating writer we recorded. */
      if (g_pt_val>=0 && g_last_rd_val==(uint32_t)g_pt_val) {
          for (int i=0;i<g_pt_n;i++) if (g_pt_live[i] && g_pt_addr[i]==(uint32_t)a) {
@@ -60131,7 +60202,7 @@ index 11c34709..2d7550c0 100644
                  fprintf(stderr,"[PT-HIT] persistent trunc [0x%08X]=0x%08X\n  TRUNCATED-BY:%s\n  READ-BACK-BY:%s\n",
                          (uint32_t)a,(uint32_t)g_pt_val, g_pt_bt[i], rb); }
              g_pt_live[i]=0; break; } }
-@@ -1803,7 +2251,7 @@ uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0;
+@@ -1803,7 +2322,7 @@ uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0;
      /* PPU_RVAL=<hex>: catch where a value is READ FROM memory (its source loc) —
       * the complement to PPU_WVAL, to find the origin of the 0xC708C708 poison. */
      { static std::atomic<int64_t> rv=-2; if (rv==-2){ const char* e=getenv("PPU_RVAL"); rv=e?(int64_t)strtoul(e,0,16):-1; }
@@ -60140,7 +60211,7 @@ index 11c34709..2d7550c0 100644
          char* mb=(char*)GetModuleHandleA(0); void* bt[20]; unsigned short fr=RtlCaptureStackBackTrace(0,20,bt,0);
          char ln[820]; int p=snprintf(ln,sizeof ln,"[RVAL] read 0x%08X = 0x%08X guest:",(uint32_t)a,(uint32_t)rv);
          for(int i=0;i<fr && i<10;i++){ uintptr_t tgt=(uintptr_t)bt[i]; uint32_t bg=0; uintptr_t bh=0;
-@@ -1883,7 +2331,7 @@ uint64_t vm_read64(uint64_t a) { if (vm_oob((uint32_t)a,8)) return 0;
+@@ -1883,7 +2402,7 @@ uint64_t vm_read64(uint64_t a) { if (vm_oob((uint32_t)a,8)) return 0;
  #ifdef _WIN32
      { static std::atomic<int64_t> r6=-2; if(r6==-2){const char*e=getenv("PPU_RVAL64"); r6=e?(int64_t)strtoul(e,0,16):-1;}
        if(r6>=0){ uint64_t vb=__builtin_bswap64(v);
@@ -60149,7 +60220,7 @@ index 11c34709..2d7550c0 100644
            void* bt[24]; unsigned short fr=RtlCaptureStackBackTrace(0,24,bt,0);
            char ln[820]; int p=snprintf(ln,sizeof ln,"[RVAL64] read64 0x%08X = 0x%016llX guest:",(uint32_t)a,(unsigned long long)vb);
            for(int i=0;i<fr && i<10;i++){ uintptr_t tgt=(uintptr_t)bt[i]; uint32_t bg=0; uintptr_t bh=0;
-@@ -2021,11 +2469,13 @@ static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra
+@@ -2021,11 +2540,13 @@ static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra
                 * as three different guest functions. ctx->lr is written by the
                 * lifter at every direct call site, so it names the real caller. */
                extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
@@ -60165,7 +60236,7 @@ index 11c34709..2d7550c0 100644
                /* On the first write to the watched word, dump the guest caller
                 * chain so the origin of a null field can be walked up-stack. */
                extern void ppu_dump_guest_stack(ppu_context*, const char*);
-@@ -2041,7 +2491,7 @@ static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra
+@@ -2041,7 +2562,7 @@ static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra
      if (!b) return;
      if (a >= b + 0x40 && a < b + 0xC0) {
          static int _n = 0;
@@ -60174,7 +60245,7 @@ index 11c34709..2d7550c0 100644
              fprintf(stderr, "[sync-write] +0x%02X <- 0x%X (w%d) guest-fn=0x%08X\n",
                      a - b, v, width, ppu_prof_resolve_host(ra));
      }
-@@ -2116,8 +2566,8 @@ void flow_lookup_alloc(unsigned int p) {
+@@ -2116,8 +2637,8 @@ void flow_lookup_alloc(unsigned int p) {
      else      fprintf(stderr, "[alloc-tag] garbage obj 0x%08X is in NO live alloc -> use-after-free or pool/untracked\n", p);
  }
  
@@ -60185,7 +60256,7 @@ index 11c34709..2d7550c0 100644
  
  /* Per-thread active guest context, for the crash handler to report the guest PC
   * (ctx->pc, updated by lifted code at block boundaries) of a host AV. */
-@@ -2151,6 +2601,11 @@ static uint32_t g_addr[PPU_HASH_SIZE];
+@@ -2151,6 +2672,11 @@ static uint32_t g_addr[PPU_HASH_SIZE];
  static ppu_fn   g_fn[PPU_HASH_SIZE];
  static uint32_t g_fn_count = 0;
  
@@ -60197,7 +60268,7 @@ index 11c34709..2d7550c0 100644
  extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
  {
      uint32_t a = (uint32_t)addr;
-@@ -2159,11 +2614,11 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
+@@ -2159,11 +2685,11 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
       * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
      for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
          if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
@@ -60211,7 +60282,7 @@ index 11c34709..2d7550c0 100644
          fprintf(stderr, "[ppu] function table full (%u/%u) -- raise PPU_HASH_BITS; "
                  "0x%08X dropped\n", g_fn_count, (unsigned)PPU_HASH_SIZE, a);
  }
-@@ -2228,7 +2683,7 @@ extern "C" void ydkj_memmove_0036FA74(ppu_context* ctx)
+@@ -2228,7 +2754,7 @@ extern "C" void ydkj_memmove_0036FA74(ppu_context* ctx)
      if (vm_base && dst <= 0x400240A8u && 0x400240A8u < dst + n) {
          uint32_t soff = 0x400240A8u - dst + src;
          uint32_t sval = __builtin_bswap32(*(volatile uint32_t*)(vm_base + soff));
@@ -60220,7 +60291,7 @@ index 11c34709..2d7550c0 100644
              fprintf(stderr,"[memfix] copy dst=0x%08X src=0x%08X n=0x%X -> 0x400240A8 gets src[0x%08X]=0x%08X\n",
                      dst, src, n, soff, sval);
      }
-@@ -2559,15 +3014,144 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+@@ -2559,15 +3085,144 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
   * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
  static PPU_THREAD_LOCAL uint32_t g_icall_target;
  static PPU_THREAD_LOCAL int      g_icall_target_set;
@@ -60367,7 +60438,7 @@ index 11c34709..2d7550c0 100644
  {
      static std::atomic<int> on = -1;
      if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
-@@ -2614,7 +3198,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2614,7 +3269,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
        if(bc){ unsigned t=(unsigned)ctx->thread_id & 63; g_bc_last[t]=(uint32_t)ctx->ctr; g_bc_cnt[t]++; } }
  #ifdef _WIN32
      { static std::atomic<int64_t> tw=-2; if(tw==-2){const char*e=getenv("PPU_TOCWATCH"); tw=e?(int64_t)strtoul(e,0,16):-1;}
@@ -60376,7 +60447,7 @@ index 11c34709..2d7550c0 100644
          char* mb=(char*)GetModuleHandleA(0); void* bt[24]; unsigned short fr=RtlCaptureStackBackTrace(0,24,bt,0);
          char ln[800]; int p=snprintf(ln,sizeof ln,"[TOCWATCH] r2=0x%08X ctr=0x%08X bt:",(uint32_t)ctx->gpr[2],(uint32_t)ctx->ctr);
          for(int i=0;i<fr;i++) p+=snprintf(ln+p,sizeof(ln)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
-@@ -2790,7 +3374,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2790,7 +3445,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                  uint32_t _c = __builtin_bswap32(*(volatile uint32_t*)(vm_base + _opd));
                  if (_c && (_c & 3) == 0) {
                      static int _n2 = 0;
@@ -60385,7 +60456,7 @@ index 11c34709..2d7550c0 100644
                          fprintf(stderr, "[ppu] OPD-RECOVER: ctr=0 -> dispatching opd[0]=0x%08X\n", _c);
                      addr = _c;
                  }
-@@ -2859,7 +3443,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2859,7 +3514,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          ppu_fn fn2 = ppu_lookup(toc_reg);
          if (fn2) {
              static int _n = 0;
@@ -60394,7 +60465,7 @@ index 11c34709..2d7550c0 100644
              ctx->gpr[2] = addr;        /* callee TOC = the (TOC) value from the code slot */
              addr = toc_reg; ctx->ctr = toc_reg;
              fn = fn2;
-@@ -2869,10 +3453,10 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2869,10 +3524,10 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
           * chain that never converges) can dispatch recursively without bound
           * and blow the host stack. Cap the depth, log once, then unwind. */
@@ -60407,7 +60478,7 @@ index 11c34709..2d7550c0 100644
                  fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
              return;
          }
-@@ -2889,9 +3473,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2889,9 +3544,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
          g_vcall_sp++;
          fn(ctx);
@@ -60420,7 +60491,7 @@ index 11c34709..2d7550c0 100644
              if (_tf) ctx->gpr[2] = _toc0;
              tf(ctx);
          }
-@@ -2899,7 +3483,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2899,7 +3554,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          /* PPU_RETWATCH=<hex>: catch the first vcall(s) whose RETURN value (r3)
           * equals this, pinning the exact virtual method that produces the poison. */
          { static std::atomic<int64_t> rw=-2; if(rw==-2){const char*e=getenv("PPU_RETWATCH"); rw=e?(int64_t)strtoul(e,0,16):-1;}
@@ -60429,7 +60500,7 @@ index 11c34709..2d7550c0 100644
              fprintf(stderr,"[RETWATCH] vcall -> func_%08X returned r3=0x%08X\n", addr, (uint32_t)rw);
  #ifdef _WIN32
              void* bt[16]; unsigned short fr=RtlCaptureStackBackTrace(0,16,bt,0);
-@@ -2939,7 +3523,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2939,7 +3594,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
            if(_nv && ((tgt & 3u)!=0u || tgt < 0x10000u || tgt >= 0x40000000u)) _invalid = true; }
          if (_invalid) {
              static int _gn = 0;
@@ -60438,7 +60509,7 @@ index 11c34709..2d7550c0 100644
                uint32_t sp = (uint32_t)ctx->gpr[1];
                for (int d = 0; d < 12 && sp; d++) {
                    const uint32_t next = vm_read32(sp + 4);
-@@ -2953,13 +3537,13 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -2953,13 +3608,13 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                    for (int i = 0; i < 24; i++) fprintf(stderr, " %08X", vm_read32(a0 + 4 * i));
                    fputc('\n', stderr); } }
  #ifdef _WIN32
@@ -60454,7 +60525,7 @@ index 11c34709..2d7550c0 100644
                  void* bt[24]; const int fr = backtrace(bt, 24);
                  backtrace_symbols_fd(bt, fr, 2); } }
  #endif
-@@ -3198,7 +3782,8 @@ extern "C" int lv2_try_syscall(ppu_context* ctx);
+@@ -3198,7 +3853,8 @@ extern "C" int lv2_try_syscall(ppu_context* ctx);
   * A few syscalls the CRT needs at boot are handled inline (boot-tuned); the
   * rest are dispatched to the real lv2 table, and only genuinely-unregistered
   * numbers fall through to the return-CELL_OK stub. */
@@ -60464,7 +60535,7 @@ index 11c34709..2d7550c0 100644
  /* In-flight lv2 syscall per guest thread; 0 = not in a syscall. See the guard
   * in lv2_syscall() below. */
  #define PS3_SC_INFLIGHT_MAX 64
-@@ -3215,6 +3800,15 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3215,6 +3871,15 @@ extern "C" void lv2_syscall(ppu_context* ctx)
            const char* e = getenv("PPU_GUARD_EA");
            if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
      uint64_t num = ctx->gpr[11];
@@ -60480,7 +60551,7 @@ index 11c34709..2d7550c0 100644
      /* Milestone: which lv2 calls this title makes, in first-occurrence order.
       * Formatting the key each time is noise next to the profiler stamp below,
       * which resolves a host return address to a guest function. */
-@@ -3224,28 +3818,36 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3224,28 +3889,36 @@ extern "C" void lv2_syscall(ppu_context* ctx)
       * A thread blocked in a syscall shows no in-flight HLE (syscalls do not go
       * through ps3_hle_call) and a stale CTR, so without this a wedged thread is
       * just "somewhere in ntdll". Cleared on every exit path by the guard. */
@@ -60523,7 +60594,7 @@ index 11c34709..2d7550c0 100644
          void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
          uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
          for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-@@ -3253,7 +3855,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3253,7 +3926,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                  bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[7],(uint32_t)ctx->lr); } }
      /* Trace the port_send(port=1) sender (the cri kick): who sends it + the data
       * (data=0 seen -> is the decode-job payload null? a real uninit field?). */
@@ -60532,7 +60603,7 @@ index 11c34709..2d7550c0 100644
          void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
          uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
          for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-@@ -3387,7 +3989,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3387,7 +4060,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                  bt[bn] = 0;
                  if (strstr(bt, pat)) {
                      static int tn = 0;
@@ -60541,7 +60612,7 @@ index 11c34709..2d7550c0 100644
                          fprintf(stderr, "%c[TTY_BT] \"%.90s\"%c", 10, bt, 10);
                          ppu_log_host_chain("tty-bt");
                      }
-@@ -3406,7 +4008,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3406,7 +4079,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                  strstr(pt, "sentinel") || strstr(pt, "double-deallocate") ||
                  strstr(pt, "out of memory on request")) {
                  static int pc = 0;
@@ -60550,7 +60621,7 @@ index 11c34709..2d7550c0 100644
              }
          }
          /* DIAGNOSTIC (FLOW_PSSGTRACE=1): when the title's tty output carries a
-@@ -3474,7 +4076,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3474,7 +4147,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
              uint32_t _rv=(uint32_t)ctx->gpr[3];
              if (num < 1024) { s_acc[num]+=_dt; s_cnt[num]++; }
              if (_dt >= 150 || (num==130 && _dt >= 8)) {
@@ -60559,7 +60630,7 @@ index 11c34709..2d7550c0 100644
                  void* ra=__builtin_return_address(0);
                  uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
                  for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-@@ -3701,7 +4303,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
+@@ -3701,7 +4374,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                            if (memcmp(vm_base + keep_ea, keep, keep_len)) {
                                memcpy(vm_base + keep_ea, keep, keep_len);
                                static int n = 0;
@@ -60568,7 +60639,7 @@ index 11c34709..2d7550c0 100644
                            }
                            Sleep(2);
                        } } };
-@@ -3751,19 +4353,30 @@ extern "C" void (*g_ppu_thread_entry_trampoline)(ppu_context*);
+@@ -3751,19 +4424,30 @@ extern "C" void (*g_ppu_thread_entry_trampoline)(ppu_context*);
   * block; this is the same thing for the static path.
   *
   * ponytail: bump allocator, never freed. A thread's block is dead once it
@@ -60603,7 +60674,7 @@ index 11c34709..2d7550c0 100644
      if (g_tls_filesz) memcpy(vm_base + base, vm_base + g_tls_vaddr, g_tls_filesz);
      if (g_tls_memsz > g_tls_filesz)
          memset(vm_base + base + g_tls_filesz, 0, g_tls_memsz - g_tls_filesz);
-@@ -3785,7 +4398,7 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
+@@ -3785,7 +4469,7 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
      }
      g_active_ctx = ctx;
      fn(ctx);
@@ -60612,7 +60683,7 @@ index 11c34709..2d7550c0 100644
  }
  
  /* Install that trampoline without going through ppu_run().
-@@ -3863,6 +4476,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+@@ -3863,6 +4547,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
  
      ppu_context ctx;
      memset(&ctx, 0, sizeof(ctx));
@@ -60620,7 +60691,7 @@ index 11c34709..2d7550c0 100644
      ctx.gpr[1]  = s_cb_sp;
      ctx.gpr[2]  = toc;
      ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
-@@ -3886,7 +4500,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+@@ -3886,7 +4571,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
  #endif
      g_active_ctx = &ctx;
      fn(&ctx);
@@ -60629,7 +60700,7 @@ index 11c34709..2d7550c0 100644
      g_active_ctx = saved_active;
      return ctx.gpr[3];
  }
-@@ -3908,6 +4522,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
+@@ -3908,6 +4593,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
  
      ppu_context ctx;
      memset(&ctx, 0, sizeof(ctx));
@@ -60637,7 +60708,7 @@ index 11c34709..2d7550c0 100644
      ctx.gpr[1]  = s_cb_sp;
      ctx.gpr[2]  = toc;
      ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
-@@ -3926,7 +4541,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
+@@ -3926,7 +4612,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
  #endif
      g_active_ctx = &ctx;
      fn(&ctx);
@@ -60646,7 +60717,7 @@ index 11c34709..2d7550c0 100644
      g_active_ctx = saved_active;
      return ctx.gpr[3];
  }
-@@ -3959,6 +4574,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
+@@ -3959,6 +4645,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
  
      ppu_context ctx;
      memset(&ctx, 0, sizeof(ctx));
@@ -60654,7 +60725,7 @@ index 11c34709..2d7550c0 100644
      ctx.gpr[1] = stack_top;   /* stack pointer */
      ctx.gpr[2] = toc;         /* TOC base (r2) */
  
-@@ -4079,7 +4695,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
+@@ -4079,7 +4766,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      g_active_ctx = &ctx;
      ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
      fn(&ctx);
@@ -60663,7 +60734,7 @@ index 11c34709..2d7550c0 100644
      return 0;
  }
  
-@@ -4174,3 +4790,33 @@ extern "C" void ppu_guest_callstack(const char* tag)
+@@ -4174,3 +4861,33 @@ extern "C" void ppu_guest_callstack(const char* tag)
  #endif
  }
  
@@ -62544,10 +62615,10 @@ index d683c247..8c56e9ed 100644
  #include "prx_loader.h"
 diff --git a/runtime/spu/ppu_line_wait.h b/runtime/spu/ppu_line_wait.h
 new file mode 100644
-index 00000000..d3df2054
+index 00000000..a7ddf79d
 --- /dev/null
 +++ b/runtime/spu/ppu_line_wait.h
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,382 @@
 +/*
 + * ps3recomp - a PPU busy-wait on guest memory, blocked until an SPU writes it
 + *
@@ -62614,6 +62685,7 @@ index 00000000..d3df2054
 +    uint32_t seq;     /* the futex word: bumped by a writer that changed the bytes */
 +    uint32_t armed;   /* PPU_WAIT_FUTEX_WAKE1: the waiter may be in (or entering) the futex wait */
 +    uint64_t lo, hi;  /* the PLW_SPAN bytes the waiter went to sleep on */
++    uint32_t pred;    /* PPU_WAIT_PRED: 0 = wake on any change; else plw_pred_ok's encoding */
 +} __attribute__((aligned(64))) plw_slot;
 +
 +typedef struct {
@@ -62641,6 +62713,7 @@ index 00000000..d3df2054
 +    uint32_t st_lane_n[8];          /* changes per u16 lane (lane 0 = bytes 0-1) */
 +    int64_t  st_first_ns, st_last_ns, st_prev_ns;   /* first, last and second-last of those */
 +    int64_t  st_lane_last_ns[8];
++    unsigned long long n_pred_skip; /* writer side: changes that left the waiter's predicate false (PPU_WAIT_PRED) */
 +} plw_state;
 +
 +__attribute__((weak)) plw_state g_plw;
@@ -62716,6 +62789,47 @@ index 00000000..d3df2054
 +    return (int)__atomic_load_n(&g_plw.wake1, __ATOMIC_RELAXED);
 +}
 +
++/* PPU_WAIT_PRED (ppu_spin_pause_on_min16): the condition the guest's poll
++ * tests, known to the waiter, so a writer wakes it only when that poll would
++ * now succeed -- not for each of the ~200 job completions of a WWS job list
++ * (inFAMOUS func_0041DEC8: done when the smallest of the seven big-endian
++ * u16 at span+2..span+14 is >= a target, unsigned, no wrap).
++ *   pred = 0                     any change (the plain wait)
++ *   pred = 0x10000 | target      min(u16 lanes 1..7) >= target
++ * The host evaluates exactly the guest's test, so a skipped wake is one the
++ * guest's next poll would have found not done. Two writers finishing the last
++ * jobs at once: each stores, then a full barrier, then reads the span, so at
++ * least one of them sees both stores and wakes (Dekker, as the plain wait).
++ * Anything a writer misses (a store nobody announces) is still found by the
++ * waiter's own re-read at its timeout. */
++static inline int plw_pred_ok(uint32_t pred, const uint8_t* sp)
++{
++    if (!pred) return 1;
++    const unsigned target = pred & 0xFFFFu;
++    unsigned m = 0xFFFFu;
++    for (int k = 1; k < 8; k++) {
++        const unsigned v = ((unsigned)__atomic_load_n(sp + 2 * k, __ATOMIC_RELAXED) << 8) |
++                           __atomic_load_n(sp + 2 * k + 1, __ATOMIC_RELAXED);
++        if (v < m) m = v;
++    }
++    return m >= target;
++}
++
++/* PPU_WAIT_PRED_NEAR: how many of plw_pred_ok's 7 lanes are still below the
++ * target (0 = the test holds). */
++static inline int plw_pred_behind(uint32_t pred, const uint8_t* sp)
++{
++    if (!pred) return 0;
++    const unsigned target = pred & 0xFFFFu;
++    int n = 0;
++    for (int k = 1; k < 8; k++) {
++        const unsigned v = ((unsigned)__atomic_load_n(sp + 2 * k, __ATOMIC_RELAXED) << 8) |
++                           __atomic_load_n(sp + 2 * k + 1, __ATOMIC_RELAXED);
++        n += v < target;
++    }
++    return n;
++}
++
 +/* PPU_CHAIN_STATS, writer side: a store of `size` bytes at guest `ea` (host
 + * `p`) overlapped the span the PPU's wait polls (st_ea). Which u16 lanes it
 + * changed and when. The span is read back from guest memory through `p`
@@ -62780,6 +62894,13 @@ index 00000000..d3df2054
 +            if (lo == __atomic_load_n(&s->lo, __ATOMIC_RELAXED) &&
 +                hi == __atomic_load_n(&s->hi, __ATOMIC_RELAXED)) continue;
 +        }
++        {   /* PPU_WAIT_PRED: the span as it is now (p - ea + w: the same guest memory) */
++            const uint32_t pr = __atomic_load_n(&s->pred, __ATOMIC_RELAXED);
++            if (pr && !plw_pred_ok(pr, p + ((int64_t)w - (int64_t)ea))) {
++                __atomic_fetch_add(&g_plw.n_pred_skip, 1ull, __ATOMIC_RELAXED);
++                continue;
++            }
++        }
 +        __atomic_fetch_add(&s->seq, 1u, __ATOMIC_SEQ_CST);
 +        /* wake1 is set before the first waiter sets `on`, and never changes */
 +        if (__atomic_load_n(&g_plw.wake1, __ATOMIC_RELAXED) &&
@@ -62796,8 +62917,10 @@ index 00000000..d3df2054
 + * (host `p`), called after a poll that found nothing.
 + *   1  it slept, until the bytes changed or timeout_ns passed;
 + *   2  it did not sleep: the bytes are not what the previous pause saw, poll again;
-+ *   0  no slot free, nothing done: the caller pauses its old way. */
-+static inline int plw_wait(uint32_t ea, const uint8_t* p, int64_t timeout_ns)
++ *   0  no slot free, nothing done: the caller pauses its old way.
++ * pred != 0 (PPU_WAIT_PRED, see plw_pred_ok): it sleeps through changes that
++ * leave the predicate false and ends when it holds (or at the timeout). */
++static inline int plw_wait_pred(uint32_t ea, const uint8_t* p, int64_t timeout_ns, uint32_t pred)
 +{
 +    static __thread uint32_t t_ea;
 +    static __thread uint64_t t_lo, t_hi;
@@ -62826,6 +62949,7 @@ index 00000000..d3df2054
 +    int woken = 0;
 +    __atomic_store_n(&s->lo, lo, __ATOMIC_RELAXED);
 +    __atomic_store_n(&s->hi, hi, __ATOMIC_RELAXED);
++    __atomic_store_n(&s->pred, pred, __ATOMIC_RELAXED);   /* before `ea`'s store: a writer that sees ea sees it */
 +    uint32_t seen = __atomic_load_n(&s->seq, __ATOMIC_SEQ_CST);
 +    __atomic_store_n(&s->ea, ea, __ATOMIC_SEQ_CST);
 +    for (;;) {
@@ -62837,7 +62961,14 @@ index 00000000..d3df2054
 +        uint64_t l2, h2;
 +        memcpy(&l2, p, 8);
 +        memcpy(&h2, p + 8, 8);
-+        if (l2 != lo || h2 != hi) { woken = 1; break; }
++        if (pred) {
++            if (plw_pred_ok(pred, p)) { woken = 1; break; }
++            if (l2 != lo || h2 != hi) {             /* moved, still not done: sleep on the new bytes */
++                lo = l2; hi = h2;
++                __atomic_store_n(&s->lo, lo, __ATOMIC_RELAXED);
++                __atomic_store_n(&s->hi, hi, __ATOMIC_RELAXED);
++            }
++        } else if (l2 != lo || h2 != hi) { woken = 1; break; }
 +        if (now >= deadline) break;
 +        plw_os_wait(&s->seq, seen, deadline - now);
 +        seen = __atomic_load_n(&s->seq, __ATOMIC_SEQ_CST);
@@ -62845,6 +62976,7 @@ index 00000000..d3df2054
 +    }
 +    __atomic_store_n(&s->ea, 0u, __ATOMIC_SEQ_CST);
 +    __atomic_store_n(&s->armed, 0u, __ATOMIC_SEQ_CST);
++    __atomic_store_n(&s->pred, 0u, __ATOMIC_RELAXED);
 +    __atomic_store_n(&s->owned, 0u, __ATOMIC_SEQ_CST);
 +    /* What the next pause compares with: the bytes as last read here. The
 +     * guest's next poll comes after this read, so if they are still the same
@@ -62857,10 +62989,15 @@ index 00000000..d3df2054
 +    __atomic_fetch_add(&g_plw.ns_slept, (unsigned long long)(now - t0), __ATOMIC_RELAXED);
 +    return 1;
 +}
++static inline int plw_wait(uint32_t ea, const uint8_t* p, int64_t timeout_ns)
++{
++    return plw_wait_pred(ea, p, timeout_ns, 0u);
++}
 +
 +#else  /* _WIN32: not ported; the callers keep their old pause */
 +static inline void plw_note_write(uint32_t ea, uint32_t size, const uint8_t* p) { (void)ea; (void)size; (void)p; }
 +static inline int  plw_wait(uint32_t ea, const uint8_t* p, int64_t timeout_ns) { (void)ea; (void)p; (void)timeout_ns; return 0; }
++static inline int  plw_wait_pred(uint32_t ea, const uint8_t* p, int64_t timeout_ns, uint32_t pred) { (void)ea; (void)p; (void)timeout_ns; (void)pred; return 0; }
 +#endif
 +
 +#endif /* PPU_LINE_WAIT_H */
@@ -70886,6 +71023,218 @@ index 00000000..0fcb241b
 +    for (int i = 0; i < PLW_SLOTS; i++) CHECK(g_plw.slot[i].ea == 0 && g_plw.slot[i].owned == 0 && g_plw.slot[i].armed == 0);
 +
 +    printf("%d passed, %d failed (PPU_WAIT_FUTEX_WAKE1=%u)\n", g_pass, g_fail, g_plw.wake1);
++    return g_fail ? 1 : 0;
++}
+diff --git a/runtime/spu/tests/test_ppu_line_wait_pred.c b/runtime/spu/tests/test_ppu_line_wait_pred.c
+new file mode 100644
+index 00000000..0cfb9778
+--- /dev/null
++++ b/runtime/spu/tests/test_ppu_line_wait_pred.c
+@@ -0,0 +1,206 @@
++/*
++ * PPU_WAIT_PRED (runtime/spu/ppu_line_wait.h plw_wait_pred / plw_pred_ok):
++ * a PPU thread waiting for a WWS job list -- done when the smallest of the
++ * seven big-endian u16 at span+2..span+14 reaches a target -- is woken by
++ * the SPU writers only when that test holds.
++ *
++ *  - plw_pred_ok is the guest's test (func_0041DEC8) on random rows, edge
++ *    values included;
++ *  - a store that leaves the test false wakes nobody (the waiter sleeps to
++ *    its timeout), one that makes it true wakes it at once;
++ *  - no lost wake: seven writers advance the seven lanes in random steps,
++ *    several of them finishing at the same moment, thousands of rounds; the
++ *    waiter (2 s timeout) never times out, and it is woken about once per
++ *    round instead of once per store;
++ *  - pred 0 is the plain wait (any change wakes).
++ *
++ * Build (from the fork root):
++ *   clang -std=gnu17 -O1 -I runtime/spu -o /tmp/test_ppu_line_wait_pred \
++ *         runtime/spu/tests/test_ppu_line_wait_pred.c -lpthread
++ * Run it twice: as is, and with PPU_WAIT_FUTEX_WAKE1=1 in the environment.
++ * Exit code: 0 if all passed, 1 if any failed.
++ */
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "../ppu_line_wait.h"
++
++static _Alignas(128) uint8_t g_mem[4096];
++#define EA 0x240u           /* the watched row (16 bytes, inside one 128-byte line) */
++
++static int g_pass, g_fail;
++#define CHECK(cond) do { if (cond) g_pass++; else { g_fail++; \
++    fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
++
++static unsigned lane(uint32_t ea, int k)
++{
++    return ((unsigned)__atomic_load_n(&g_mem[ea + 2 * k], __ATOMIC_SEQ_CST) << 8) |
++           __atomic_load_n(&g_mem[ea + 2 * k + 1], __ATOMIC_SEQ_CST);
++}
++/* func_0041DEC8, as lifted: unsigned min of lanes 1..7 against the target */
++static int guest_done(uint32_t ea, unsigned target)
++{
++    unsigned m = lane(ea, 1);
++    for (int k = 2; k < 8; k++) { const unsigned v = lane(ea, k); if (v < m) m = v; }
++    return !(m < target);
++}
++/* An SPU's PUT of one lane (stored as part of a 16-byte DMA): store, announce. */
++static void spu_put_lane(uint32_t ea, int k, unsigned v, int announce)
++{
++    __atomic_store_n(&g_mem[ea + 2 * k + 1], (uint8_t)v, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_mem[ea + 2 * k], (uint8_t)(v >> 8), __ATOMIC_RELAXED);
++    if (announce) plw_note_write(ea, 16u, g_mem + ea);
++}
++/* The guest loop with the predicate pause. */
++static int wait_done(uint32_t ea, unsigned target, int64_t timeout_ns, int use_pred)
++{
++    int sleeps = 0;
++    while (!guest_done(ea, target))
++        if (plw_wait_pred(ea, g_mem + ea, timeout_ns, use_pred ? (0x10000u | target) : 0u) == 1) sleeps++;
++    return sleeps;
++}
++
++static void test_pred_exact(void)
++{
++    uint8_t row[16];
++    unsigned seed = 12345;
++    int bad = 0;
++    for (int it = 0; it < 200000; it++) {
++        for (int i = 0; i < 16; i++) {
++            seed = seed * 1103515245u + 12345u;
++            row[i] = (uint8_t)(seed >> 16);
++        }
++        if (it % 7 == 0) { row[2] = row[3] = 0xFF; }          /* edges */
++        if (it % 11 == 0) { row[14] = row[15] = 0; }
++        seed = seed * 1103515245u + 12345u;
++        const unsigned target = (it % 13 == 0) ? 0u : (it % 17 == 0) ? 0xFFFFu : (seed >> 8) & 0xFFFFu;
++        unsigned m = 0xFFFFu;
++        for (int k = 1; k < 8; k++) { const unsigned v = (unsigned)row[2 * k] << 8 | row[2 * k + 1]; if (v < m) m = v; }
++        const int want = !(m < target);
++        if (plw_pred_ok(0x10000u | target, row) != want) bad++;
++        if (plw_pred_ok(0u, row) != 1) bad++;
++    }
++    CHECK(bad == 0);
++}
++
++/* ---- one waiter, one store that does not finish, then one that does ---- */
++static volatile int g_phase;
++static void* finisher(void* p)
++{
++    (void)p;
++    while (g_phase != 1) usleep(100);
++    usleep(30000);
++    spu_put_lane(EA, 3, 5, 1);            /* lanes 1..7: 9 9 5 9 9 9 9 -> min 5 < 9: no wake */
++    usleep(100000);
++    spu_put_lane(EA, 3, 9, 1);            /* min 9: wake */
++    return NULL;
++}
++static void test_no_wake_until_done(void)
++{
++    memset(g_mem, 0, sizeof g_mem);
++    for (int k = 1; k < 8; k++) spu_put_lane(EA, k, 9, 0);
++    spu_put_lane(EA, 3, 4, 0);
++    const unsigned long long sk0 = g_plw.n_pred_skip, wk0 = g_plw.n_woken, to0 = g_plw.n_timeout;
++    pthread_t t; g_phase = 0;
++    pthread_create(&t, NULL, finisher, NULL);
++    /* first pause on these bytes: not a sleep (the guest must poll them) */
++    CHECK(plw_wait_pred(EA, g_mem + EA, 2000000000ll, 0x10000u | 9u) == 2);
++    g_phase = 1;
++    const int64_t t0 = plw_now_ns();
++    int sleeps = wait_done(EA, 9, 2000000000ll, 1);
++    const int64_t dt = plw_now_ns() - t0;
++    pthread_join(t, NULL);
++    CHECK(sleeps >= 1);
++    CHECK(dt >= 120000000ll);             /* not woken by the store that left min at 5 */
++    CHECK(dt < 1000000000ll);             /* woken by the finishing store, not the 2 s timeout */
++    CHECK(g_plw.n_pred_skip - sk0 >= 1);
++    CHECK(g_plw.n_woken - wk0 >= 1);
++    CHECK(g_plw.n_timeout == to0);
++}
++
++/* ---- stress: seven writers, many rounds, simultaneous last stores ---- */
++#define ROUNDS 3000
++static volatile unsigned g_round_target;
++static volatile int g_stop;
++/* a reusable barrier (macOS has no pthread_barrier_t) */
++typedef struct { pthread_mutex_t mu; pthread_cond_t cv; int n, waiting, gen; } bar_t;
++static bar_t g_bar;
++static void bar_init(bar_t* b, int n) { pthread_mutex_init(&b->mu, NULL); pthread_cond_init(&b->cv, NULL); b->n = n; b->waiting = 0; b->gen = 0; }
++static void bar_wait(bar_t* b)
++{
++    pthread_mutex_lock(&b->mu);
++    const int gen = b->gen;
++    if (++b->waiting == b->n) { b->waiting = 0; b->gen++; pthread_cond_broadcast(&b->cv); }
++    else while (gen == b->gen) pthread_cond_wait(&b->cv, &b->mu);
++    pthread_mutex_unlock(&b->mu);
++}
++static void* lane_writer(void* p)
++{
++    const int k = (int)(intptr_t)p;
++    unsigned seed = 777u * (unsigned)k + 1u;
++    for (;;) {
++        bar_wait(&g_bar);           /* round start */
++        if (g_stop) break;
++        const unsigned target = g_round_target;
++        unsigned v = lane(EA, k);
++        while (v < target) {
++            seed = seed * 1103515245u + 12345u;
++            v += 1u + ((seed >> 16) % 3u);
++            if (v > target) v = target;
++            spu_put_lane(EA, k, v, 1);
++            if ((seed >> 20) % 4u == 0) { for (volatile int s = 0; s < 200; s++) {} }
++        }
++        bar_wait(&g_bar);           /* round end */
++    }
++    return NULL;
++}
++static void test_stress(int use_pred)
++{
++    memset(g_mem, 0, sizeof g_mem);
++    g_stop = 0;
++    bar_init(&g_bar, 8);
++    pthread_t th[8];
++    for (int k = 1; k < 8; k++) pthread_create(&th[k], NULL, lane_writer, (void*)(intptr_t)k);
++    const unsigned long long to0 = g_plw.n_timeout, wk0 = g_plw.n_woken, sl0 = g_plw.n_sleep;
++    const unsigned long long wc0 = g_plw.n_wake_calls, sk0 = g_plw.n_pred_skip;
++    unsigned target = 0;
++    int max_sleeps = 0;
++    for (int r = 0; r < ROUNDS; r++) {
++        target += 20u;
++        if (target > 0xFF00u) {                  /* start the counters over below the cap */
++            memset(g_mem, 0, sizeof g_mem);
++            target = 20u;
++        }
++        g_round_target = target;
++        bar_wait(&g_bar);
++        const int s = wait_done(EA, target, 2000000000ll, use_pred);
++        if (s > max_sleeps) max_sleeps = s;
++        bar_wait(&g_bar);
++    }
++    g_stop = 1;
++    bar_wait(&g_bar);
++    for (int k = 1; k < 8; k++) pthread_join(th[k], NULL);
++    const unsigned long long to = g_plw.n_timeout - to0, wk = g_plw.n_woken - wk0, sl = g_plw.n_sleep - sl0;
++    const unsigned long long wc = g_plw.n_wake_calls - wc0, sk = g_plw.n_pred_skip - sk0;
++    printf("stress pred=%d: %d rounds, %llu sleeps, %llu woken, %llu timeouts, %llu wake calls, %llu pred skips, max %d sleeps a round\n",
++           use_pred, ROUNDS, sl, wk, to, wc, sk, max_sleeps);
++    CHECK(to == 0);                              /* no lost wake */
++    if (use_pred) {
++        CHECK(sk > 0);
++        CHECK(wc <= (unsigned long long)ROUNDS * 3u);   /* about one wake a round (WAKE1 off: the last few stores may each send one) */
++    }
++}
++
++int main(void)
++{
++    test_pred_exact();
++    test_no_wake_until_done();
++    test_stress(0);
++    test_stress(1);
++    printf("%d passed, %d failed\n", g_pass, g_fail);
 +    return g_fail ? 1 : 0;
 +}
 diff --git a/runtime/spu/tests/test_spu_approx_inout.c b/runtime/spu/tests/test_spu_approx_inout.c

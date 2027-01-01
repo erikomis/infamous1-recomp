@@ -42,6 +42,26 @@ HOOKS = [
     },
 ]
 
+# Lifted statements replaced by another call of the toolkit's (declared by
+# the chunk like a hook). `old` is the lifter's line, `new` the replacement;
+# both name ctx, so ppu_reg_locals.py has the registers in ctx there.
+SWAPS = [
+    {
+        # PPU_WAIT_PRED (ps3recomp runtime/ppu/ppu_loader.cpp): the main
+        # thread's WWS job-list wait in func_00420AD8 polls func_0041DEC8,
+        # "min of the seven u16 at r4+2..r4+14 >= r5"; at the back-edge
+        # 0x00420B1C r4 is still the row and r5 the target (r31, which
+        # func_0041DEC8 does not write). With the predicate the SPU writers
+        # wake the thread when that test holds, not at every job's end.
+        'name': 'ppu_spin_pause_on_min16',
+        'addr': 0x00420B1C,
+        'func': 'func_00420AD8',
+        'decl': 'extern "C" void ppu_spin_pause_on_min16(uint32_t ea, uint32_t target); /* tools/apply_ppu_hooks.py */\n',
+        'old': '{ ppu_spin_pause_on((uint32_t)ctx->gpr[4]); goto loc_00420B00; }',
+        'new': '{ ppu_spin_pause_on_min16((uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5]); goto loc_00420B00; }',
+    },
+]
+
 INCLUDE_RE = re.compile(r'^#include "ppu_recomp\.h"[^\n]*\n', re.M)
 
 
@@ -77,6 +97,22 @@ def edit(text: str, h: dict, revert: bool, header_declares: bool, cpp: bool = Tr
             raise ValueError('no #include "ppu_recomp.h" to put the declaration after')
         text = text[:m.end()] + decl + text[m.end():]
     return text, n_plain, n_hooked
+
+
+def swap(text: str, w: dict, revert: bool):
+    """-> (new text, sites with the old statement, sites with the new one)."""
+    n_old, n_new = text.count(w['old']), text.count(w['new'])
+    if revert:
+        return text.replace(w['new'], w['old']).replace(w['decl'], ''), n_old, n_new
+    if not n_old and not n_new:
+        return text, 0, 0
+    text = text.replace(w['old'], w['new'])
+    if w['decl'] not in text:
+        m = INCLUDE_RE.search(text)
+        if not m:
+            raise ValueError('no #include "ppu_recomp.h" to put the declaration after')
+        text = text[:m.end()] + w['decl'] + text[m.end():]
+    return text, n_old, n_new
 
 
 def main() -> int:
@@ -127,6 +163,30 @@ def main() -> int:
                       f"{', ' + str(n_hooked) + ' already had it' if n_plain and n_hooked else ''}")
         if not sites:
             print(f"apply_ppu_hooks: no site for {h['name']} (0x{h['addr']:08X}, {h['func']}) in {args.dir}", file=sys.stderr)
+            rc = 1
+    for w in SWAPS:
+        sites = 0
+        for path in chunks:
+            try:
+                new, n_old, n_new = swap(out[path], w, args.revert)
+            except ValueError as e:
+                print(f'apply_ppu_hooks: {os.path.basename(path)}: {e}', file=sys.stderr)
+                rc = 1
+                continue
+            if not n_old and not n_new:
+                continue
+            sites += n_old + n_new
+            where = f"{w['name']} @ 0x{w['addr']:08X}, {os.path.basename(path)}"
+            if args.check:
+                print(f"{where}: {n_new} of {n_old + n_new} site(s) swapped")
+                continue
+            out[path] = new
+            if args.revert:
+                print(f"{where}: {'restored at ' + str(n_new) + ' site(s)' if n_new else 'was not swapped'}")
+            else:
+                print(f"{where}: {'swapped at ' + str(n_old) + ' site(s)' if n_old else 'already swapped'}")
+        if not sites:
+            print(f"apply_ppu_hooks: no site for {w['name']} (0x{w['addr']:08X}, {w['func']}) in {args.dir}", file=sys.stderr)
             rc = 1
     if rc or args.check:
         return rc
