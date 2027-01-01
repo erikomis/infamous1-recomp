@@ -179,14 +179,20 @@ void inf1_anim_scan_wait(void)
     if (__builtin_expect(mode == 3, 0)) {
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        ppu_spin_pause_on(s_aw_seen.ea + 8);
+        ppu_spin_pause_on(s_aw_seen.ea);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         aw_stats(AW_PAUSED, (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)));
         return;
     }
-    /* +8: the doubleword ppu_spin_pause_on arms its WFE on (the last four
-     * counters). The reservation granule is 16 bytes at the least and a cache
-     * line on the cores in use, so a store to any of the seven ends the wait;
-     * the kernel's event stream bounds it either way. */
-    ppu_spin_pause_on(s_aw_seen.ea + 8);
+    /* The row itself (+0x40: the announced count, then the seven SPU
+     * counters). PPU_WAIT_FUTEX (on by default on Android) watches exactly
+     * the 16 bytes at this address and is woken only when an SPU store
+     * changes them. It used to get +8, the doubleword a WFE pause arms on,
+     * which is only line-exact for WFE: the futex then watched the last four
+     * counters and the next row's first eight bytes, so a job finished on SPU
+     * 0, 1 or 2 woke nobody and the pass waited for the 1 ms timeout
+     * (chain-stats "back" 0.6-1.0 ms on these waits, 44 us on the job-list
+     * wait, 2027-01-01). The WFE path takes the same address (its ldxr reads
+     * the doubleword at ea & ~7, the monitor covers the line). */
+    ppu_spin_pause_on(s_aw_seen.ea);
 }

@@ -95,7 +95,7 @@ int main(void)
     inf1_anim_scan_wait();                           /* takes the picture */
     assert(s_pauses == 0);
     inf1_anim_scan_wait();                           /* nothing moved: pauses, armed on the counters' second doubleword */
-    assert(s_pauses == 1 && s_pause_ea == LISTS + 0x48);
+    assert(s_pauses == 1 && s_pause_ea == LISTS + 0x40);   /* the row: the futex watches these 16 bytes */
     wr16(LISTS + 0x44, 1);
     inf1_anim_scan_wait();
     assert(s_pauses == 1);
