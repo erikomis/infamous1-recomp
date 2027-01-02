@@ -67972,7 +67972,7 @@ index 7c1089c2..d122dbf3 100644
                              (unsigned)(return_pc & SPU_LS_MASK), pc, ctx->image_id, ctx->host_depth,
                              (int)ctx->resident_ovl); }
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 8d967680..32fb0964 100644
+index 8d967680..20a22dbd 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
 @@ -385,22 +385,23 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
@@ -68084,7 +68084,20 @@ index 8d967680..32fb0964 100644
      return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)sh)), vdupq_n_u8(15)));
  }
  #else
-@@ -772,6 +822,77 @@ SPU__NV_SLOW uint32x4_t spu__fma_fix(uint32x4_t r, uint32x4_t ok, uint32x4_t a,
+@@ -629,7 +679,12 @@ SPU__SF_V3(spu__fnms_s, spu__fma_any(x, y, z, 0x80000000u, 0))
+  * call with the operands moved through general registers (tests/bench/spu: fa 13.4 ns, fma
+  * 27.8 ns per op, latency). */
+ #define SPU__NV_INLINE static inline __attribute__((always_inline))
++/* preserve_all: the caller's vectors stay in their registers across the rare fix-up (see SPR_XCOLD in spu_region.h) */
++#if defined(__clang__) && defined(__aarch64__) && !defined(SPR_XCOLD_PLAIN)
++#define SPU__NV_SLOW   static inline __attribute__((noinline, cold, preserve_all))
++#else
+ #define SPU__NV_SLOW   static inline __attribute__((noinline, cold))
++#endif
+ SPU__NV_INLINE uint32x4_t spu__nv_bexp(uint32x4_t x) { return vshrq_n_u32(vshlq_n_u32(x, 1), 24); }
+ SPU__NV_INLINE uint32x4_t spu__nv_plain(uint32x4_t x) {         /* biased exponent 1..254 */
+     return vcltq_u32(vsubq_u32(spu__nv_bexp(x), vdupq_n_u32(1)), vdupq_n_u32(254));
+@@ -772,6 +827,77 @@ SPU__NV_SLOW uint32x4_t spu__fma_fix(uint32x4_t r, uint32x4_t ok, uint32x4_t a,
      return vld1q_u32(o);
  }
  SPU__NV_INLINE u128 spu__nv_u128(uint32x4_t v) { u128 r; vst1q_u32(r._u32, v); return r; }
@@ -68162,7 +68175,7 @@ index 8d967680..32fb0964 100644
  SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
      const uint32x4_t xa = vld1q_u32(a._u32), yb = vld1q_u32(b._u32);
      const uint32x4_t x = xa, y = veorq_u32(yb, vdupq_n_u32(negb));
-@@ -788,9 +909,9 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
+@@ -788,9 +914,9 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
      if (!spu__nv_all4(ok)) r = spu__fa_fix(r, ok, xa, yb, negb);
      return spu__nv_u128(r);
  }
@@ -68175,7 +68188,7 @@ index 8d967680..32fb0964 100644
      const uint32x4_t x = vld1q_u32(a._u32), y = vld1q_u32(b._u32);
      uint32x2_t oklo, okhi, zlo, zhi;
      const float32x2_t lo = spu__nv_trunc0(vmulq_f64(spu__nv_lo(x), spu__nv_lo(y)), &oklo, &zlo, NULL);
-@@ -825,9 +946,11 @@ SPU__NV_INLINE u128 spu__nv_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+@@ -825,9 +951,11 @@ SPU__NV_INLINE u128 spu__nv_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
      if (!spu__nv_all4(ok)) r = spu__fma_fix(r, ok, xa, y, zc, negp, negc);
      return spu__nv_u128(r);
  }
@@ -68190,7 +68203,7 @@ index 8d967680..32fb0964 100644
  #else
  static inline u128 spu_fa(u128 a, u128 b) { return spu__fa_s(a, b); }
  static inline u128 spu_fs(u128 a, u128 b) { return spu__fs_s(a, b); }
-@@ -858,6 +981,286 @@ SPU__SF_V2(spu_fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
+@@ -858,6 +986,286 @@ SPU__SF_V2(spu_fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
  #undef SPU__SF_V2
  #undef SPU__SF_V3
  
@@ -68477,7 +68490,7 @@ index 8d967680..32fb0964 100644
  /* cflts / cfltu: value * 2^(173 - i8), truncated toward zero, saturating to the integer range.
   * csflt / cuflt: integer / 2^(155 - i8) as an extended-range single (truncated). The ISA leaves
   * scales outside 0..127 undefined; these compute the same formula for them. */
-@@ -874,11 +1277,74 @@ static inline uint32_t spu__cfl_lane(uint32_t x, int scale, int is_unsigned) {
+@@ -874,11 +1282,74 @@ static inline uint32_t spu__cfl_lane(uint32_t x, int scale, int is_unsigned) {
      const uint32_t v = sh >= 0 ? m << sh : (sh <= -24 ? 0 : m >> -sh);
      return neg ? 0u - v : v;
  }
@@ -68556,7 +68569,7 @@ index 8d967680..32fb0964 100644
      r._u32[i] = v ? spu__sf_pack(0, v, -(155 - (i8 & 0xFF))) : 0; } return r; }
  
  /* fi -- Floating Interpolate (SPU ISA v1.2, p. 219; frest/frsqest output
-@@ -898,7 +1364,7 @@ static inline u128 spu_cuflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i+
+@@ -898,7 +1369,7 @@ static inline u128 spu_cuflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i+
   * exponent-0 estimate is a zero operand, and a result whose exponent would
   * drop below 1 underflows -- both give +0, the only zero the SPU produces.
   * Exponent 255 is ordinary extended range, so 1/0 stays at the top of it. */
@@ -68565,7 +68578,7 @@ index 8d967680..32fb0964 100644
      u128 r;
      for (int i = 0; i < 4; i++) {
          const uint32_t est = b._u32[i];
-@@ -920,7 +1386,84 @@ static inline u128 spu_fi(u128 a, u128 b) {
+@@ -920,7 +1391,84 @@ static inline u128 spu_fi(u128 a, u128 b) {
      return r;
  }
  
@@ -68650,7 +68663,7 @@ index 8d967680..32fb0964 100644
  static inline uint64_t spu__dw_get(u128 r, int i) { return ((uint64_t)r._u32[2*i] << 32) | r._u32[2*i+1]; }
  static inline void spu__dw_put(u128* r, int i, uint64_t u) { r->_u32[2*i] = (uint32_t)(u >> 32); r->_u32[2*i+1] = (uint32_t)u; }
  static inline int spu__d_isnan(uint64_t u) { return (u & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull; }
-@@ -937,10 +1480,11 @@ static inline uint64_t spu__d_out(double d) {
+@@ -937,10 +1485,11 @@ static inline uint64_t spu__d_out(double d) {
      const uint64_t x = spu__dw_get(a, i), y = spu__dw_get(b, i); \
      spu__dw_put(&r, i, (spu__d_isnan(x) || spu__d_isnan(y)) ? 0x7FF8000000000000ull \
                         : spu__d_out(spu__d_in(x) op spu__d_in(y))); } return r; }
@@ -68665,7 +68678,7 @@ index 8d967680..32fb0964 100644
  /* dfma = a*b + c, dfms = a*b - c, dfnms = -(a*b - c), dfnma = -(a*b + c); c is rt. Fused. */
  static inline u128 spu__dfmx(u128 a, u128 b, u128 c, int negate, int subtract) { u128 r;
      for (int i = 0; i < 2; i++) {
-@@ -955,10 +1499,11 @@ static inline u128 spu__dfmx(u128 a, u128 b, u128 c, int negate, int subtract) {
+@@ -955,10 +1504,11 @@ static inline u128 spu__dfmx(u128 a, u128 b, u128 c, int negate, int subtract) {
          spu__dw_put(&r, i, (negate && !spu__d_isnan(u)) ? u ^ 0x8000000000000000ull : u);
      }
      return r; }
@@ -68681,7 +68694,7 @@ index 8d967680..32fb0964 100644
  /* fesd: the single in word 2i (IEEE format, section 9.2.1) extended to doubleword i: exact,
   * Inf stays Inf, a NaN becomes the default QNaN, a denormal becomes +0.
   * frds: doubleword i rounded (to nearest) to an IEEE single in word 2i, word 2i+1 = 0; a NaN
-@@ -974,7 +1519,7 @@ static inline u128 spu_fesd(u128 a) { u128 r;
+@@ -974,7 +1524,7 @@ static inline u128 spu_fesd(u128 a) { u128 r;
          spu__dw_put(&r, i, u);
      }
      return r; }
@@ -68690,7 +68703,7 @@ index 8d967680..32fb0964 100644
      for (int i = 0; i < 2; i++) {
          const uint64_t u = spu__dw_get(a, i);
          if (spu__d_isnan(u)) { r._u32[2*i] = 0x7FC00000u; r._u32[2*i+1] = 0; continue; }
-@@ -983,6 +1528,7 @@ static inline u128 spu_frds(u128 a) { u128 r;
+@@ -983,6 +1533,7 @@ static inline u128 spu_frds(u128 a) { u128 r;
          r._u32[2*i] = w; r._u32[2*i+1] = 0;
      }
      return r; }
@@ -68698,7 +68711,7 @@ index 8d967680..32fb0964 100644
  
  
  /* ---- SPU double-precision (2 doubles/reg; dword i = words 2i(high),2i+1(low)).
-@@ -998,8 +1544,9 @@ static inline void spu__dset(u128* r, int i, double d) {
+@@ -998,8 +1549,9 @@ static inline void spu__dset(u128* r, int i, double d) {
  }
  /* double FMA family: c = rt (accumulator, 3-register). The SPU DFMA family is FUSED (single rounding). */
  /* double compares -> per-lane 64-bit mask (RPCS3 stubs these; sane impl here). */
@@ -68710,7 +68723,7 @@ index 8d967680..32fb0964 100644
  /* Singles occupy preferred words 0 and 2 when converting doubleword lanes. */
  /* mpyhhu: high-16 x high-16 of each word, unsigned, full 32-bit product. */
  static inline u128 spu_mpyhhu_ref(u128 a, u128 b){ u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)a._u16[2*i+1]*(uint32_t)b._u16[2*i+1]; return r; }
-@@ -1016,8 +1563,9 @@ static inline u128 spu_avgb_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<16;i++
+@@ -1016,8 +1568,9 @@ static inline u128 spu_avgb_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<16;i++
  static inline u128 spu_mpyhha_ref(u128 a, u128 b, u128 t)  { u128 r; for(int i=0;i<4;i++) r._s32[i]=t._s32[i]+(int32_t)a._s16[2*i+1]*(int32_t)b._s16[2*i+1]; return r; }
  static inline u128 spu_mpyhhau_ref(u128 a, u128 b, u128 t) { u128 r; for(int i=0;i<4;i++) r._u32[i]=t._u32[i]+(uint32_t)a._u16[2*i+1]*(uint32_t)b._u16[2*i+1]; return r; }
  /* double compare greater (RPCS3 stubs these; sane impl) -> per-lane mask. */
@@ -68722,7 +68735,7 @@ index 8d967680..32fb0964 100644
  /* dftsv rt,ra,I7: double test special value (Cell BE SPU ISA). Each
   * doubleword becomes all ones if it is in any class I7 selects:
   * 0x40 NaN, 0x20 +inf, 0x10 -inf, 0x08 +0, 0x04 -0, 0x02 +denorm, 0x01 -denorm.
-@@ -1259,6 +1807,86 @@ static inline u128 spu_fsmbi(int32_t imm) {
+@@ -1259,6 +1812,86 @@ static inline u128 spu_fsmbi(int32_t imm) {
   * a word, 0..7 for a doubleword. Every store is mapped through SPU_W to land at
   * the right host index. Verified to compose correctly with the fixed shufb for
   * both cbd-generated and immediate/LS-constant controls. */
@@ -68809,7 +68822,7 @@ index 8d967680..32fb0964 100644
  static inline u128 spu_cbd_pos(int pos) {
      u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
      r._u8[SPU_W(pos & 0xF)] = 0x03;                 /* a's preferred byte = SPU byte 3 */
-@@ -1286,16 +1914,9 @@ static inline u128 spu_cdd_pos(int pos) {
+@@ -1286,16 +1919,9 @@ static inline u128 spu_cdd_pos(int pos) {
  static inline u128 spu_cbd(u128 a, int i7){ return spu_cbd_pos((int)a._u32[0]+i7); }
  static inline u128 spu_chd(u128 a, int i7){ return spu_chd_pos((int)a._u32[0]+i7); }
  static inline u128 spu_cwd_ref(u128 a, int i7){ return spu_cwd_pos((int)a._u32[0]+i7); }
@@ -68827,7 +68840,7 @@ index 8d967680..32fb0964 100644
  static inline u128 spu_cbx(u128 a, u128 b){ return spu_cbd_pos((int)(a._u32[0]+b._u32[0])); }
  static inline u128 spu_chx(u128 a, u128 b){ return spu_chd_pos((int)(a._u32[0]+b._u32[0])); }
  static inline u128 spu_cwx(u128 a, u128 b){ return spu_cwd_pos((int)(a._u32[0]+b._u32[0])); }
-@@ -1341,11 +1962,19 @@ static inline u128 spu_rotqmbyi(u128 a, int i7) { return spu_rotqmbyi_ref(a, i7)
+@@ -1341,11 +1967,19 @@ static inline u128 spu_rotqmbyi(u128 a, int i7) { return spu_rotqmbyi_ref(a, i7)
  #endif
  
  /* ---- Phase 3: halfword/byte immediate logic ---- */
@@ -68847,7 +68860,7 @@ index 8d967680..32fb0964 100644
  
  /* ---- Phase 3: borrow-generate extended ---- */
  static inline u128 spu_bgx_ref(u128 a, u128 b, u128 t) {
-@@ -1559,11 +2188,11 @@ static inline u128 spu_orx(u128 a) {
+@@ -1559,11 +2193,11 @@ static inline u128 spu_orx(u128 a) {
  }
  static inline u128 spu_gb(u128 a) {
      static const uint32_t w[4] = {8, 4, 2, 1};
@@ -68861,7 +68874,7 @@ index 8d967680..32fb0964 100644
  }
  static inline u128 spu_gbb(u128 a) {
      /* host bytes 0-7 are SPU bytes 0-7 (result bits 15-8), bytes 8-15 bits 7-0: after three
-@@ -1649,4 +2278,63 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
+@@ -1649,4 +2283,63 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
  static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
  #endif
  
@@ -69165,10 +69178,10 @@ index 00000000..e2dc9c90
 +#endif
 diff --git a/runtime/spu/spu_region.h b/runtime/spu/spu_region.h
 new file mode 100644
-index 00000000..3d3c510a
+index 00000000..5c607505
 --- /dev/null
 +++ b/runtime/spu/spu_region.h
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,572 @@
 +/*
 + * spu_region.h -- operations for whole SPU functions compiled by
 + * tools/spu_regions.py.
@@ -69230,6 +69243,14 @@ index 00000000..3d3c510a
 +typedef __m128i V;
 +#define SPR_I  static inline __attribute__((always_inline))
 +#define SPR_COLD static __attribute__((noinline, cold, unused))
++/* The exact float paths (spr_x_*) run only when a lane is out of range, but a plain call there makes the region keep
++ * its live vectors out of v16-v31 (and the top halves of v8-v15) around it. preserve_all moves that save into the
++ * rare callee. SPR_XCOLD_PLAIN keeps the plain call. */
++#if defined(__clang__) && defined(__aarch64__) && !defined(SPR_XCOLD_PLAIN)
++#define SPR_XCOLD static __attribute__((noinline, cold, preserve_all, unused))
++#else
++#define SPR_XCOLD SPR_COLD
++#endif
 +#define SPR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 +
 +SPR_I V    spr_v(u128 a) { V v; memcpy(&v, &a, 16); return v; }
@@ -69383,15 +69404,15 @@ index 00000000..3d3c510a
 +}
 +SPR_I V spr_fcmeq(V a, V b) { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
 +/* the exact forms, any operand: the host's result where it is in range, integers in the other lanes */
-+#define SPR_X2(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const V f = spr_##name(a_, b_); const int m = spr_bad(spr_mag(f)); \
++#define SPR_X2(name, expr) SPR_XCOLD V spr_x_##name(V a_, V b_) { const V f = spr_##name(a_, b_); const int m = spr_bad(spr_mag(f)); \
 +    if (!m) return f; \
 +    const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
 +    for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-+#define SPR_X3(name, expr) SPR_COLD V spr_x_##name(V a_, V b_, V c_) { const V f = spr_##name(a_, b_, c_); const int m = spr_bad(spr_mag(f)); \
++#define SPR_X3(name, expr) SPR_XCOLD V spr_x_##name(V a_, V b_, V c_) { const V f = spr_##name(a_, b_, c_); const int m = spr_bad(spr_mag(f)); \
 +    if (!m) return f; \
 +    const u128 a = spr_u(a_), b = spr_u(b_), c = spr_u(c_); u128 r = spr_u(f); \
 +    for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i], z = c._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-+#define SPR_XC(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const int m = spr_badc(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
++#define SPR_XC(name, expr) SPR_XCOLD V spr_x_##name(V a_, V b_) { const int m = spr_badc(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
 +    if (!m) return f; \
 +    const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
 +    for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
