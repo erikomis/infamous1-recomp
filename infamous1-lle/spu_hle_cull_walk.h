@@ -19,6 +19,12 @@
  *                         1 / on:  on (merged record walker)
  *                         stats:   on, with call counters printed at exit
  *
+ *   INFAMOUS1_CULL_NATIVE 0 / off: nothing changes here. unset / 1 / check / stats: the
+ *                         entry at 0x5028 is spu_hle_cull_native.h's host code
+ *                         (cn_walk_gen, made from the merged function by
+ *                         tools/cull_native/gen.py); what is described above
+ *                         is then its fallback and check's reference.
+ *
  * Note: Unlike skinning, the record walker issues MFC DMA channels on chunk
  * refill, so "check" mode is intentionally restricted to non-channel unit tests
  * via inf1_spu_cull_walk_set_mode().
@@ -85,12 +91,23 @@ void inf1_spu_cull_walk_set_mode(int m)
 }
 uint64_t inf1_spu_cull_walk_merged_calls(void) { return __atomic_load_n(&s_cwalk_st.merged, __ATOMIC_RELAXED); }
 
+/* INFAMOUS1_CULL_NATIVE: the walker as host code, in front of all of the above (0x5028 only) */
+#include "spu_hle_cull_native.h"
+
 static inline __attribute__((always_inline)) uint32_t inf1_spu_cull_walk(
         spu_context* ctx, uint8_t* ls, uint32_t csr,
-        inf1_cull_walk_fn chain, inf1_cull_walk_fn merged, inf1_cull_walk_ok_fn ok)
+        inf1_cull_walk_fn chain, inf1_cull_walk_fn merged, inf1_cull_walk_ok_fn ok, const uint32_t root)
 {
     int m = s_cwalk_mode;
     if (CWALK_UNLIKELY(m < 0)) m = cwalk_mode_init();
+#ifdef INF1_CULL_NATIVE_GEN
+    if (root == 0x5028u) {
+        uint32_t r;
+        if (inf1_cull_native(ctx, ls, csr, chain, merged, ok, m != CWALK_OFF, &r)) return r;
+    }
+#else
+    (void)root;
+#endif
     if (CWALK_UNLIKELY(m == CWALK_OFF)) return chain(ctx, ls, csr);
     if (CWALK_UNLIKELY(m == CWALK_STATS)) {
         const uint64_t c = __atomic_add_fetch(&s_cwalk_st.calls, 1, __ATOMIC_RELAXED);
@@ -106,7 +123,7 @@ static inline __attribute__((always_inline)) uint32_t inf1_spu_cull_walk(
     static int jobmod_50f371dc382d_e3d90_region_##A##_merged_ok(const spu_context* ctx); \
     static uint32_t inf1_spu_cull_walk_##lo(spu_context* ctx, uint8_t* ls, uint32_t csr, inf1_cull_walk_fn chain) { \
         return inf1_spu_cull_walk(ctx, ls, csr, chain, jobmod_50f371dc382d_e3d90_region_##A##_merged, \
-                                  jobmod_50f371dc382d_e3d90_region_##A##_merged_ok); }
+                                  jobmod_50f371dc382d_e3d90_region_##A##_merged_ok, 0x##A##u); }
 CWALK_ROOT(5028, 05028)
 CWALK_ROOT(6cf8, 06CF8)
 #undef CWALK_ROOT

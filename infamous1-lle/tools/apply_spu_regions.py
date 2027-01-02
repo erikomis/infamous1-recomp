@@ -80,6 +80,7 @@ NATIVE = {
             "include": "../../spu_hle_cull_walk.h",
             "funcs": {0x5028: "inf1_spu_cull_walk_5028", 0x6CF8: "inf1_spu_cull_walk_6cf8"},
             "needs": "_region_{addr:05X}_merged(spu_context* ctx, uint8_t* ls, uint32_t csr)\n{{",
+            "gen": "cull_native/gen.py",    # INFAMOUS1_CULL_NATIVE: the walker as host code, made from the merged function
         },),
     },
     "jobmod_2e6aac472eee_ec2c0": {
@@ -220,7 +221,26 @@ def native_part(regc, name, raw, spec):
         src = src[:i] + wrap + src[i + len(heads[addr]):]
         n += 1
     regc.write_text(src)
+    if "gen" in spec:
+        native_gen(regc, name, spec["gen"])
     return n
+
+
+def native_gen(regc, name, script):
+    """Host code a script of tools/ makes from the file's own merged function (its apply(regc): idempotent, made again
+    each time). A script that can not read the function leaves the file without it, and its knob then does nothing."""
+    import importlib.util
+    path = Path(__file__).resolve().parent / script
+    mod_spec = importlib.util.spec_from_file_location("native_gen_" + path.stem, path)
+    mod = importlib.util.module_from_spec(mod_spec)
+    try:
+        mod_spec.loader.exec_module(mod)
+        note = mod.apply(regc)
+    except (SystemExit, OSError) as e:
+        print(f"{name}: {script} left out: {e}")
+        return
+    if note:
+        print(f"{name}: {script}: {note}")
 
 
 def hook(srcc, prefix, report):
